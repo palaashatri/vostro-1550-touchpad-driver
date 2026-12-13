@@ -37,8 +37,18 @@ used for analysis was intentionally non-elevated).
    (Adjust paths to your WDK version. The default build is
    observe-only; `DLL0508_ENABLE_TRANSFORM=1` is opt-in, see
    `docs/ARCHITECTURE.md`.)
-2. Link `Dll0508Filter.sys` against `ntoskrnl.lib`, `hal.lib`,
-   `WdfLdr.lib`, `BufferOverflowK.lib` with entry `DriverEntry`.
+2. Link `Dll0508Filter.sys` (`/DRIVER /KERNEL /SUBSYSTEM:NATIVE
+   /ENTRY:FxDriverEntry /NODEFAULTLIB`) against `ntoskrnl.lib`,
+   `hal.lib`, `wmilib.lib`, `BufferOverflowFastFailK.lib` (Win10+;
+   `BufferOverflowK.lib` is Win7-era), `WdfLdr.lib`, and the KMDF stub
+   `WdfDriverEntry.lib` from `Lib\wdf\kmdf\x64\1.31` — the stub's
+   `FxDriverEntry` binds the framework version and calls our
+   `DriverEntry`. Pin KMDF 1.31 in include dir, lib dir, and INF
+   (`KmdfLibraryVersion=1.31`): WDK 26100's default stub is 1.33,
+   which will not load on Windows 10 19044. Verify the 1.31 folders
+   exist before building (`dir "%KITS%\Lib\wdf\kmdf\x64\1.31"`).
+   Catalog with `inf2cat /driver:<pkg> /os:10_VB_X64,10_GE_X64` and
+   test-sign the `.cat` with `signtool` (SHA256).
 
 ## Test-signing (development machines only)
 

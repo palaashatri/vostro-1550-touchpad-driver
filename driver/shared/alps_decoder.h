@@ -19,7 +19,45 @@
 #ifndef ALPS_DECODER_H
 #define ALPS_DECODER_H
 
+#if defined(_KERNEL_MODE) || defined(_NTDDK_)
+/* Kernel builds: WDK 26100 km headers ship no <stdint.h>, and MSVC's
+ * user-mode stdint.h conflicts with km crtdefs (C4005/C4083 observed).
+ * Provide fixed-width types directly, guarded so prior includes win. */
+#ifndef _UINT8_T_DEFINED
+typedef unsigned char uint8_t;
+#define _UINT8_T_DEFINED
+#endif
+#ifndef _UINT16_T_DEFINED
+typedef unsigned short uint16_t;
+#define _UINT16_T_DEFINED
+#endif
+#ifndef _UINT32_T_DEFINED
+typedef unsigned int uint32_t;
+#define _UINT32_T_DEFINED
+#endif
+#ifndef _UINT64_T_DEFINED
+typedef unsigned long long uint64_t;
+#define _UINT64_T_DEFINED
+#endif
+#ifndef _INT8_T_DEFINED
+typedef signed char int8_t;
+#define _INT8_T_DEFINED
+#endif
+#ifndef _INT16_T_DEFINED
+typedef short int16_t;
+#define _INT16_T_DEFINED
+#endif
+#ifndef _INT32_T_DEFINED
+typedef int int32_t;
+#define _INT32_T_DEFINED
+#endif
+#ifndef _INT64_T_DEFINED
+typedef long long int64_t;
+#define _INT64_T_DEFINED
+#endif
+#else
 #include <stdint.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {

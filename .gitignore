@@ -1,9 +1,14 @@
-# Portable toolchains and downloads (Node, Ghidra, JDK, Zig)
-tools/
+# Portable toolchains and downloads (Node, Ghidra, JDK, Zig, VS/WDK NuGet)
+tools/*
+!tools/*.ps1
 
 # Proprietary vendor binary copy used only as REA analysis target.
 # Never redistribute; evidence JSON/strings derived from it are kept.
 evidence/target/
+
+# Bulk REA pseudocode dump (derived from the proprietary binary;
+# manifest/index retained in evidence root JSONs, full dump local only)
+evidence/decompiled-apfiltr/
 
 # Build outputs
 *.exe

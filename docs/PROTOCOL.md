@@ -64,13 +64,14 @@ registers. **None of these command sequences is sent by this driver yet**
 2. **"PinnacleAG" 9-byte mode:** the vendor INF section for DLL0508
    (`MouFilter_Inst_W8_Dell_M12_04` + `[PAG1p4_Multi.AddReg]`) writes
    `PinnacleAG_PacketSize=9`, and the vendor binary contains
-   `pinnacle.c` / `pinna1p4.c` modules. This strongly suggests the
-   vendor driver puts the device in an extended mode with 9-byte
-   packets — but the bit layout of that mode is **not** the documented
-   Linux v3 6-byte layout and must not be conflated with it. Establishing
-   it requires REA/Ghidra decompilation evidence plus runtime packet
-   capture (Phase 1 ring buffer); until then this project's decoder
-   deliberately refuses 9-byte/PinnacleAG input.
+   `pinnacle.c` / `pinna1p4.c` modules. REA/Ghidra decompilation of
+   `Apfiltr.sys` (782 functions, `evidence/decompiled-apfiltr/`) now
+   establishes the vendor-side layouts — see "Vendor packet modes
+   (REA evidence)" below. These are **not** the Linux v3 layouts and
+   must not be conflated with them. Which collector DLL0508 actually
+   runs depends on runtime probe-signature bytes, so this project's
+   decoder still deliberately refuses vendor-mode input until the
+   Phase 2 probe + capture confirms the path on hardware.
 3. **Coordinate maxima for this unit:** vendor registry reports
    `XResolution=1056`, `YResolution=800`. How those map to raw device
    coordinates in each mode requires capture/probe evidence.
@@ -78,9 +79,78 @@ registers. **None of these command sequences is sent by this driver yet**
    trackstick in Dell's setup guide; treat stick/interleaved forms as
    irrelevant unless probing says otherwise.
 
+## Vendor packet modes (REA/Ghidra evidence from `Apfiltr.sys`)
+
+Decompiled with REA 7.1.0 + Ghidra 12.2 (`decompile-all`: 840 selected,
+782 written, 0 failed; `evidence/decompiled-apfiltr/functions/`).
+Function names below are Ghidra `FUN_<addr>` labels; formulas are
+transcribed from pseudocode (subject to the Ghidra 12.2.0
+`ghidra-9996` caveat for switch-heavy code — the dispatchers here are
+if-chains, but treat all of this as decompiler output, not source).
+
+Per-byte dispatcher `FUN_0001e330` routes by probe-signature bytes
+stored at devExt+0x101..0x103:
+
+- **Signature `(b0==0x88) && ((b1&0xb0)==0xb0)` → MT collector**
+  `FUN_0006b0e8` (buffer `DAT_844a8`): sync requires
+  `(b0&0x48)==0x48`, `(b3&0x48)==0x48`, `b2` bit6 clear, `b5` bit6
+  clear (index state %6); 3 sync failures → quarantine state 10.
+  Decoder `FUN_0006b1f8` (GP/MT):
+  - packet ID (devExt+0x9500) from `p4` bit6 (id2), `p4` bit0 (id3),
+    `p0` bit4 (id4), `p1` bit6 (id5); id6 dispatch exists (assignment
+    site not located in the read range — unresolved minor point).
+  - `F1x = (((p2&0x3f)*2|(p2&0x80))<<4) | (p3>>1&0x18 | p3&7)`
+  - `F1y = (p1<<3)|(p0&7)`, then `F1y = 0x7ff - F1y` (11-bit invert)
+  - `F2x = (((p4&0x3f|p3&0x80)*2|(p4&0x80))<<3)` + id-specific low-bit
+    patches; `F2y = (((p5&0x3f)*2|(p5&0x80))<<3)` + patches, then
+    `F2y = 0x7ff - F2y`
+  - `Rest` flags = `p0` bits 4,5; `Btn = p0>>7` (bit7);
+    finger count `(p5&3)+1` (set in the id3 branch).
+  - SP (trackstick) sub-decoder in the same function:
+    `X = ((p3<<2 ^ p2)&0x40)^p2`, `Z = ((p3>>1 ^ p5)&0x40)^p5`,
+    `Y = (p3&0x20)*2 | (p3&7) | (p4&0xb8)` — Vostro 1550 has no stick.
+- **Otherwise → GP collector** (buffer `DAT_84330`): first byte must
+  satisfy `(b&0x8f)==0x8f`, later bytes bit7 clear; store index is
+  `state & 0xf`, state advances `% PacketSizeField` in `FUN_0001e198`.
+  Completion handlers:
+  - Signature `(0x88, 0x08 → +0x800 | (b1&0xb0)==0xb0 → word)` nonzero
+    → `FUN_000682d0`: hardcoded 6-byte framing; `(p3&0xf)==0xf &&
+    (p5&0xc0)==0x40` → bitmap helper `FUN_0006891c`, else position
+    decode `FUN_0001d390`; `p5==0x3f` → stick flag.
+  - Signature zero → `PacketSize`-length framing (complete at index
+    7/8 when `index+1==PacketSizeField`) → `FUN_0001d9b4`:
+    `FUN_0001d390` position decode + `FUN_0001dac0` bitmap assembly
+    (13-bit sliding window `((byte[i+1]&0x3f)<<7)|(byte[i]&0x7f)`
+    accumulated across packets by phase counter at devExt+0x3168).
+
+`PacketSizeField` (devExt+0x158): defaults 6 (three init functions) or
+8 (`FUN_000408cc` init), overridden by registry `PinnacleAG_PacketSize`
+(read at `FUN_00020a18`/`FUN_00041924`; DLL0508 INF value = 9). Its low
+two bits select the `FUN_0001d390` byte-index variant
+(`iVar4=(size&3)!=0 ? 4:3` coord byte, `iVar5=3/4` button byte); 9
+selects the same variant as 6.
+
+`FUN_0001d390` GP position decode (vendor layout — differs from Linux
+v3: X low bits come from `p0` bits 3-2, not 5-4; Z is `(p5&0x3f)*2`):
+
+```
+X = (((byte[iVar4]&0x30) | (p0>>2 & 0xc)) >> 2) | ((p1&0x7f)<<4)
+Y = (byte[iVar4]&0x0f) | ((p2&0x7f)<<4)
+Z = (p5&0x3f)*2
+```
+
+Button-byte packing in both helpers is internal (devExt+0x3082/0x301c
+bit shuffles); a clean L/R/M mapping for vendor modes is **not**
+claimed here. Coordinate maxima for vendor modes are likewise not
+asserted — `XResolution=1056/YResolution=800` scaling between raw
+coords and `MOUSE_INPUT_DATA` was not traced end-to-end. Still unknown:
+which collector a DLL0508 unit actually enters (needs its runtime
+signature bytes 0x101..0x103), and `FUN_00023788` (the alternate GP
+completion when signature byte 3 ∉ {0x89,0x8a}) was not read.
+
 ## Verification status
 
-- Decoder logic: 41 unit checks pass (hand-encoded vectors from the
-  layouts above; see `tests/packet_tests.c`).
-- DLL0508-specific mode/packet evidence: pending (REA/Ghidra analysis of
-  `Apfiltr.sys` + on-hardware capture). See `docs/REA-ANALYSIS.md`.
+- Decoder logic (Linux-documented layouts): 41 unit checks pass (see
+  `tests/packet_tests.c`).
+- Vendor-mode layouts above: REA/Ghidra decompilation evidence only;
+  no hardware capture yet. See `docs/REA-ANALYSIS.md`.

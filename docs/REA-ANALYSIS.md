@@ -125,13 +125,23 @@ Outcome (recorded in that Evidence file):
   conclusions below therefore require cross-checks, not blind trust in
   switch-heavy decompilation.
 
-Targeted follow-ups (searches for `Pinnacle`, `PinnacleAG`,
-`8042PRTCTRL` string/procedure references, then address-based
-`function`/`decompile` dossiers on the hits) are recorded in
-`evidence\rea-search-*.json` when each run completes; findings are
-folded into `docs/PROTOCOL.md` only where the decompilation is
-conclusive. No conclusion in this repo depends on decompilation that
-has not been recorded here.
+Targeted follow-ups completed and recorded:
+
+- `rea search "Pinnacle"` → `evidence\rea-search-pinnacle.json`:
+  36 `PinnacleAG_*` registry names (0x73d00…) + `pinnacle.c` path.
+  `rea search "8042PRTCTRL"` → 1 hit at 0x76790.
+  (`rea search "PinnacleAG"` failed transiently with
+  `provider_unavailable` at open — retryable, no target refusal; the
+  substring search already covered those strings.)
+- `rea xrefs 0x73d00` → referencing instructions 0x20bdb, 0x43a3f;
+  `rea xrefs 0x76790` → 0x40b5a (`evidence\rea-xrefs-*.json`).
+- `rea decompile-all --output evidence\decompiled-apfiltr` → exit 0:
+  840 selected, **782 written, 0 failed**, 58 external
+  (`evidence\rea-decompile-all.json` manifest + index/journal).
+  Packet-path findings (dispatcher `FUN_0001e330`, GP decode
+  `FUN_0001d390`, MT decode `FUN_0006b1f8`, bitmap `FUN_0001dac0`,
+  collectors `FUN_0006b0e8`/`FUN_000682d0`) are transcribed with
+  caveats in `docs/PROTOCOL.md` ("Vendor packet modes").
 
 ## Clean-room boundary (honest statement)
 

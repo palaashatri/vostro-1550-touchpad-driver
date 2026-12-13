@@ -144,9 +144,14 @@ Dll0508Filter_EvtIoInternalDeviceControl(
         }
         ctx->UpperConnectData = *connectData;
         /* Redirect mouclass reports through our service callback.
-         * The modified CONNECT_DATA is forwarded down with the IRP. */
+         * The modified CONNECT_DATA is forwarded down with the IRP.
+         * CONNECT_DATA.ClassService is PVOID in kbdmou.h; the cast is
+         * the documented Moufiltr pattern (warnings 4055/4152). */
+#pragma warning(push)
+#pragma warning(disable:4055 4152)
         connectData->ClassDeviceObject = WdfDeviceWdmGetDeviceObject(device);
-        connectData->ClassService = Dll0508Filter_ServiceCallback;
+        connectData->ClassService = (PVOID)Dll0508Filter_ServiceCallback;
+#pragma warning(pop)
         break;
     }
     case IOCTL_INTERNAL_MOUSE_DISCONNECT:
@@ -357,7 +362,9 @@ Dll0508Filter_ServiceCallback(
         *InputDataConsumed = (ULONG)(InputDataEnd - InputDataStart);
         return;
     }
-    ctx->UpperConnectData.ClassService(
+    /* CONNECT_DATA.ClassService is PVOID (kbdmou.h); call through the
+     * PSERVICE_CALLBACK_ROUTINE typedef, per the Moufiltr contract. */
+    ((PSERVICE_CALLBACK_ROUTINE)ctx->UpperConnectData.ClassService)(
         ctx->UpperConnectData.ClassDeviceObject,
         InputDataStart,
         InputDataEnd,
