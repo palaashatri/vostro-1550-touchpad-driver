@@ -61,6 +61,19 @@ powershell -ExecutionPolicy Bypass -File .\installer\uninstall-driver.ps1
 Release zip (installer + signed package + docs) is built by
 `tools/make-release.ps1` and by the GitLab pipeline (below).
 
+## Settings application
+
+`app\TouchpadSettings.exe` (in the release zip; source in `app/src/`,
+built by `app\build-settings.cmd`) mirrors the vendor Dell Touchpad
+utility panels — Device Select, Button Settings, Single-Finger /
+Two-Finger / Multi-Finger Gestures, Touchpad Settings, External Mouse
+Settings, taskbar-icon toggle, Version (shows Phase-2a probe results
+when present). It persists to `HKLM\SOFTWARE\Dell0508Filter\Settings`;
+driver-side values are consumed by the Phase 2 transform build
+(double-click speed / button swap apply immediately via Windows mouse
+settings; device enable/disable also tries `pnputil` when elevated).
+Run it elevated (`install-driver.ps1` flow) to write HKLM settings.
+
 ## Build from source
 
 - Visual Studio 2022 Build Tools (VC++ workload) + Windows SDK/WDK **26100**

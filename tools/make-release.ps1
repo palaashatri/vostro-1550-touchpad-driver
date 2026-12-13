@@ -24,6 +24,14 @@ New-Item -ItemType Directory -Force -Path `
 
 Copy-Item (Join-Path $root 'installer\*') (Join-Path $stage 'installer') -Force
 Copy-Item (Join-Path $pkgSrc '*') (Join-Path $stage 'driver-pkg') -Force
+$appExe = Join-Path $root 'tools\build-check\app\TouchpadSettings.exe'
+if (Test-Path $appExe) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage 'app') | Out-Null
+    Copy-Item $appExe (Join-Path $stage 'app') -Force
+    Write-Host 'Included settings app (app\TouchpadSettings.exe)'
+} else {
+    Write-Warning 'Settings app not built - run app\build-settings.cmd first (zip will lack app\).'
+}
 Copy-Item (Join-Path $root 'docs\*') (Join-Path $stage 'docs') -Force
 Copy-Item (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE') $stage -Force
 
