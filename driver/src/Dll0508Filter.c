@@ -27,6 +27,14 @@ static const DEVPROPKEY Dll0508DevpropInstanceId = {
     256 /* DEVPROP_TYPE_STRING pid */
 };
 
+#if DLL0508_ENABLE_PROBE
+static VOID Dll0508Filter_ProbeDpcRoutine(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2);
+#endif
+
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceAdd)
@@ -106,21 +114,39 @@ Dll0508Filter_EvtDeviceAdd(
         KeInitializeEvent(&ctx->ProbeEvent, SynchronizationEvent, FALSE);
         /* Capture instance ID now (physical device only available via
          * DeviceInit here) for later registry diagnostics. */
-        (void)IoGetDevicePropertyData(
-            WdfFdoInitWdmGetPhysicalDevice(DeviceInit),
-            &Dll0508DevpropInstanceId,
-            LOCALE_NEUTRAL,
-            0, /* DEVPROPNT_GENERAL (not defined in 26100 headers) */
-            sizeof(ctx->ProbeInstanceId),
-            ctx->ProbeInstanceId,
-            &required,
-            NULL);
+        ctx->ProbeInstanceId[ARRAYSIZE(ctx->ProbeInstanceId) - 1] = L'\0';
+        {
+            PDEVICE_OBJECT physicalDevice =
+                WdfFdoInitWdmGetPhysicalDevice(DeviceInit);
+            DEVPROPTYPE propertyType = DEVPROP_TYPE_EMPTY;
+            if (physicalDevice != NULL) {
+                NTSTATUS propStatus = IoGetDevicePropertyData(
+                    physicalDevice,
+                    &Dll0508DevpropInstanceId,
+                    LOCALE_NEUTRAL,
+                    0, /* DEVPROPNT_GENERAL (not defined in 26100 headers) */
+                    sizeof(ctx->ProbeInstanceId),
+                    ctx->ProbeInstanceId,
+                    &required,
+                    &propertyType);
+                if (!NT_SUCCESS(propStatus)) {
+                    ctx->ProbeInstanceId[0] = L'\0';
+                }
+                ctx->ProbeInstanceId[ARRAYSIZE(ctx->ProbeInstanceId) - 1] = L'\0';
+            }
+        }
+        KeInitializeDpc(&ctx->ProbeDpc,
+                        Dll0508Filter_ProbeDpcRoutine,
+                        ctx);
         {
             WDF_WORKITEM_CONFIG workConfig;
             WDF_OBJECT_ATTRIBUTES workAttributes;
 
             WDF_WORKITEM_CONFIG_INIT(&workConfig,
                                      Dll0508Filter_EvtProbeWorkItem);
+            /* The probe blocks for seconds (sends + reply waits); do not
+             * hold the device serialization lock while doing so. */
+            workConfig.AutomaticSerialization = FALSE;
             WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
                 &workAttributes, DLL0508_PROBE_WORK_CONTEXT);
             workAttributes.ParentObject = device;
@@ -298,7 +324,9 @@ Dll0508Filter_IsrHook(
                 ctx->ProbeReply[probeIndex] = probeByte;
             }
             if (probeIndex + 1 >= ctx->ProbeExpected) {
-                KeSetEvent(&ctx->ProbeEvent, IO_NO_INCREMENT, FALSE);
+                /* KeSetEvent is DISPATCH_LEVEL-max; the ISR hook runs at
+                 * DIRQL. Queue the DPC (legal at DIRQL) to signal. */
+                (void)KeInsertQueueDpc(&ctx->ProbeDpc, NULL, NULL);
             }
             *ContinueProcessing = FALSE;
             return TRUE;
@@ -474,6 +502,24 @@ Dll0508Filter_ServiceCallback(
  * is disabled during probing so no motion packets interleave. Any
  * failure still re-enables the device with F4 below.
  */
+
+static VOID
+Dll0508Filter_ProbeDpcRoutine(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2
+    )
+{
+    PDLL0508_FILTER_CONTEXT ctx = (PDLL0508_FILTER_CONTEXT)DeferredContext;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    if (ctx != NULL) {
+        (void)KeSetEvent(&ctx->ProbeEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
 
 static NTSTATUS
 Dll0508Filter_SendByteSync(
@@ -692,6 +738,12 @@ Dll0508Filter_EvtProbeWorkItem(
 
     DLL0508_DBG(("Dll0508Filter: probe start\n"));
     Dll0508Filter_ProbeStage(ctx, L"workitem-enter", STATUS_SUCCESS);
+    /* Let i8042prt finish its own reset/enable sequencing first. */
+    {
+        LARGE_INTEGER settleDelay;
+        settleDelay.QuadPart = -100LL * 10000; /* 100 ms */
+        (void)KeDelayExecutionThread(KernelMode, FALSE, &settleDelay);
+    }
     {
         NTSTATUS f5Status = Dll0508Filter_SendByteSync(ctx, 0xF5);
         Dll0508Filter_ProbeStage(ctx, L"after-f5", f5Status);

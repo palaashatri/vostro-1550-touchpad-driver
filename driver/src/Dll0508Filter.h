@@ -86,6 +86,7 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     volatile LONG ProbeStarted;
     LONG ProbeExpected;
     KEVENT ProbeEvent;
+    KDPC ProbeDpc;
     UCHAR ProbeReply[3];
     UCHAR ProbeE6[3];
     UCHAR ProbeE7[3];
