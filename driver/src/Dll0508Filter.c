@@ -82,7 +82,38 @@ Dll0508Filter_EvtDeviceAdd(
                               WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) {
         DLL0508_DBG(("Dll0508Filter: WdfIoQueueCreate failed 0x%x\n", status));
+        return status;
     }
+
+#if DLL0508_ENABLE_PROBE
+    {
+        PDLL0508_FILTER_CONTEXT ctx = FilterGetData(device);
+        ctx->DeviceHandle = device;
+        KeInitializeEvent(&ctx->ProbeEvent, SynchronizationEvent, FALSE);
+        {
+            WDF_WORKITEM_CONFIG workConfig;
+            WDF_OBJECT_ATTRIBUTES workAttributes;
+
+            WDF_WORKITEM_CONFIG_INIT(&workConfig,
+                                     Dll0508Filter_EvtProbeWorkItem);
+            WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
+                &workAttributes, DLL0508_PROBE_WORK_CONTEXT);
+            workAttributes.ParentObject = device;
+            status = WdfWorkItemCreate(&workConfig,
+                                       &workAttributes,
+                                       &ctx->ProbeWorkItem);
+            if (NT_SUCCESS(status)) {
+                ProbeGetData(ctx->ProbeWorkItem)->Ctx = ctx;
+            } else {
+                /* Probe is optional diagnostics; never fail AddDevice. */
+                DLL0508_DBG(("Dll0508Filter: probe workitem failed 0x%x\n",
+                             status));
+                status = STATUS_SUCCESS;
+                ctx->ProbeWorkItem = NULL;
+            }
+        }
+    }
+#endif
     return status;
 }
 
@@ -179,6 +210,14 @@ Dll0508Filter_EvtIoInternalDeviceControl(
         ctx->QueueMousePacket = hookMouse->QueueMousePacket;
         hookMouse->Context = ctx;
         hookMouse->IsrRoutine = Dll0508Filter_IsrHook;
+#if DLL0508_ENABLE_PROBE
+        /* Stack is connected (i8042prt sends this after CONNECT):
+         * run the one-time identification probe from a work item. */
+        if (ctx->ProbeWorkItem != NULL &&
+            InterlockedCompareExchange(&ctx->ProbeStarted, 1, 0) == 0) {
+            WdfWorkItemEnqueue(ctx->ProbeWorkItem);
+        }
+#endif
         break;
     }
     default:
@@ -219,6 +258,28 @@ Dll0508Filter_IsrHook(
         ctx->Ring[index & (LONG)DLL0508_RING_MASK] = *DataByte;
         InterlockedIncrement(&ctx->ObservedBytes);
     }
+
+#if DLL0508_ENABLE_PROBE
+    /* Probe reply collection (Phase 2a): while the probe thread expects
+     * replies, capture data bytes (skipping a leading ACK 0xFA, which
+     * can only be a command acknowledge - reply first bytes are
+     * 0x00-0x07/0x62/0x73/0x88 by format) and swallow them so i8042prt
+     * does not assemble them into mouse packets. */
+    if (ctx->ProbeState == 1 && DataByte != NULL) {
+        UCHAR probeByte = *DataByte;
+        if (!(probeByte == 0xFA && ctx->ProbeReceived == 0)) {
+            LONG probeIndex = InterlockedIncrement(&ctx->ProbeReceived) - 1;
+            if (probeIndex < 3) {
+                ctx->ProbeReply[probeIndex] = probeByte;
+            }
+            if (probeIndex + 1 >= ctx->ProbeExpected) {
+                KeSetEvent(&ctx->ProbeEvent, IO_NO_INCREMENT, FALSE);
+            }
+            *ContinueProcessing = FALSE;
+            return TRUE;
+        }
+    }
+#endif
 
     if (ctx->UpperIsrHook != NULL) {
         result = ctx->UpperIsrHook(ctx->UpperHookContext,
@@ -375,3 +436,238 @@ Dll0508Filter_ServiceCallback(
         InputDataEnd,
         InputDataConsumed);
 }
+
+#if DLL0508_ENABLE_PROBE
+/*
+ * Phase 2a identification probe (docs/PHASE2.md).
+ *
+ * Sequence (vendor queue entries, DAT_00082af0 table):
+ *   F5 (disable), E6 E6 E9 -> 3 reply bytes (E6 report),
+ *   E7 E7 E7 E9 -> 3 (E7 signature), EC EC EC E9 -> 3 (EC report),
+ *   EA (exit command mode / stream), F4 (enable, always).
+ * Replies are collected by the ISR hook (ProbeState == 1). The device
+ * is disabled during probing so no motion packets interleave. Any
+ * failure still re-enables the device with F4 below.
+ */
+
+static NTSTATUS
+Dll0508Filter_SendByteSync(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ UCHAR Command
+    )
+{
+    UCHAR buffer[1] = { Command };
+    WDF_MEMORY_DESCRIPTOR descriptor;
+    WDFIOTARGET target = WdfDeviceGetIoTarget(Ctx->DeviceHandle);
+
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, buffer, sizeof(buffer));
+    return WdfIoTargetSendInternalIoctlOthersSynchronously(
+        target,
+        NULL,
+        IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER,
+        &descriptor,
+        NULL,
+        NULL,
+        NULL,
+        NULL);
+}
+
+static BOOLEAN
+Dll0508Filter_ProbeEntry(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_reads_(CommandCount) const UCHAR *Commands,
+    _In_ ULONG CommandCount,
+    _In_ LONG ExpectedReplies,
+    _Out_ UCHAR Replies[3]
+    )
+{
+    LARGE_INTEGER timeout;
+    NTSTATUS status;
+    ULONG i;
+
+    KeClearEvent(&Ctx->ProbeEvent);
+    InterlockedExchange(&Ctx->ProbeReceived, 0);
+    Ctx->ProbeExpected = ExpectedReplies;
+    InterlockedExchange(&Ctx->ProbeState, 1);
+
+    for (i = 0; i < CommandCount; i++) {
+        status = Dll0508Filter_SendByteSync(Ctx, Commands[i]);
+        if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&Ctx->ProbeState, 0);
+            DLL0508_DBG(("Dll0508Filter: probe send %02x failed 0x%x\n",
+                         Commands[i], status));
+            return FALSE;
+        }
+    }
+    if (ExpectedReplies <= 0) {
+        InterlockedExchange(&Ctx->ProbeState, 0);
+        return TRUE;
+    }
+    timeout.QuadPart = -500LL * 10000; /* 500 ms */
+    status = KeWaitForSingleObject(&Ctx->ProbeEvent,
+                                   Executive,
+                                   KernelMode,
+                                   FALSE,
+                                   &timeout);
+    InterlockedExchange(&Ctx->ProbeState, 0);
+    if (!NT_SUCCESS(status) || Ctx->ProbeReceived < ExpectedReplies) {
+        return FALSE;
+    }
+    RtlCopyMemory(Replies, Ctx->ProbeReply, 3);
+    return TRUE;
+}
+
+static VOID
+Dll0508Filter_CopyWide(
+    _Out_ PWCHAR Destination,
+    _In_ ULONG DestinationChars,
+    _In_ PCWSTR Source
+    )
+{
+    ULONG i = 0;
+
+    if (DestinationChars == 0) {
+        return;
+    }
+    while (Source[i] != L'\0' && i + 1 < DestinationChars) {
+        Destination[i] = Source[i];
+        i++;
+    }
+    Destination[i] = L'\0';
+}
+
+static VOID
+Dll0508Filter_Hex3(
+    _In_ const UCHAR Bytes[3],
+    _Out_ PWCHAR Text,
+    _In_ ULONG TextChars
+    )
+{
+    static const WCHAR hexDigits[] = L"0123456789abcdef";
+    ULONG i;
+
+    if (TextChars < 7) {
+        if (TextChars > 0) {
+            Text[0] = L'\0';
+        }
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        Text[i * 2] = hexDigits[(Bytes[i] >> 4) & 0xF];
+        Text[i * 2 + 1] = hexDigits[Bytes[i] & 0xF];
+    }
+    Text[6] = L'\0';
+}
+
+static NTSTATUS
+Dll0508Filter_ProbeWriteValue(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR ValueName,
+    _In_ PCWSTR ValueData
+    )
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS status;
+    ULONG lengthChars = 0;
+
+    status = WdfDeviceOpenRegistryKey(Ctx->DeviceHandle,
+                                      WDF_REGKEY_DEVICE_SUBKEY,
+                                      KEY_SET_VALUE,
+                                      NULL,
+                                      &key);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlInitUnicodeString(&name, ValueName);
+    while (ValueData[lengthChars] != L'\0') {
+        lengthChars++;
+    }
+    status = ZwSetValueKey(WdfRegistryWdmGetHandle(key),
+                           &name,
+                           0,
+                           REG_SZ,
+                           (PVOID)ValueData,
+                           (lengthChars + 1) * sizeof(WCHAR));
+    WdfRegistryClose(key);
+    return status;
+}
+
+VOID
+Dll0508Filter_EvtProbeWorkItem(
+    _In_ WDFWORKITEM WorkItem
+    )
+{
+    static const UCHAR e6Probe[] = { 0xE6, 0xE6, 0xE9 };
+    static const UCHAR e7Probe[] = { 0xE7, 0xE7, 0xE7, 0xE9 };
+    static const UCHAR ecProbe[] = { 0xEC, 0xEC, 0xEC, 0xE9 };
+    PDLL0508_FILTER_CONTEXT ctx = ProbeGetData(WorkItem)->Ctx;
+    WCHAR classText[16];
+    WCHAR hexText[8];
+    BOOLEAN anyOk = FALSE;
+    alps_proto_t proto;
+
+    DLL0508_DBG(("Dll0508Filter: probe start\n"));
+    if (NT_SUCCESS(Dll0508Filter_SendByteSync(ctx, 0xF5))) {
+        ctx->ProbeE6Ok = Dll0508Filter_ProbeEntry(ctx,
+                                                  e6Probe,
+                                                  ARRAYSIZE(e6Probe),
+                                                  3,
+                                                  ctx->ProbeE6);
+        ctx->ProbeE7Ok = Dll0508Filter_ProbeEntry(ctx,
+                                                  e7Probe,
+                                                  ARRAYSIZE(e7Probe),
+                                                  3,
+                                                  ctx->ProbeE7);
+        ctx->ProbeECOk = Dll0508Filter_ProbeEntry(ctx,
+                                                  ecProbe,
+                                                  ARRAYSIZE(ecProbe),
+                                                  3,
+                                                  ctx->ProbeEC);
+        (void)Dll0508Filter_SendByteSync(ctx, 0xEA);
+        anyOk = ctx->ProbeE6Ok || ctx->ProbeE7Ok || ctx->ProbeECOk;
+    }
+    /* Always re-enable the device, even if probing failed midway. */
+    (void)Dll0508Filter_SendByteSync(ctx, 0xF4);
+
+    proto = alps_classify(ctx->ProbeE7Ok ? ctx->ProbeE7 : NULL,
+                          ctx->ProbeECOk ? ctx->ProbeEC : NULL);
+    ctx->Proto = proto;
+    InterlockedExchange(&ctx->ProbeState, anyOk ? 2 : 3);
+
+    DLL0508_DBG(("Dll0508Filter: probe E6ok=%d %02x %02x %02x | "
+                 "E7ok=%d %02x %02x %02x | ECok=%d %02x %02x %02x | proto=%d\n",
+                 ctx->ProbeE6Ok,
+                 ctx->ProbeE6[0], ctx->ProbeE6[1], ctx->ProbeE6[2],
+                 ctx->ProbeE7Ok,
+                 ctx->ProbeE7[0], ctx->ProbeE7[1], ctx->ProbeE7[2],
+                 ctx->ProbeECOk,
+                 ctx->ProbeEC[0], ctx->ProbeEC[1], ctx->ProbeEC[2],
+                 (int)proto));
+
+    switch (proto) {
+    case ALPS_PROTO_V1: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v1"); break;
+    case ALPS_PROTO_V2: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v2"); break;
+    case ALPS_PROTO_V2_INTERLEAVED: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v2-interleaved"); break;
+    case ALPS_PROTO_V3: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v3"); break;
+    case ALPS_PROTO_V4: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v4"); break;
+    case ALPS_PROTO_V5: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v5"); break;
+    case ALPS_PROTO_V7: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v7"); break;
+    case ALPS_PROTO_V8: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v8"); break;
+    default: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"unknown"); break;
+    }
+
+    /* Best-effort registry record (readable without a debugger). */
+    Dll0508Filter_Hex3(ctx->ProbeE6, hexText, ARRAYSIZE(hexText));
+    (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeE6", hexText);
+    Dll0508Filter_Hex3(ctx->ProbeE7, hexText, ARRAYSIZE(hexText));
+    (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeE7", hexText);
+    Dll0508Filter_Hex3(ctx->ProbeEC, hexText, ARRAYSIZE(hexText));
+    (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeEC", hexText);
+    (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeClass", classText);
+    (void)Dll0508Filter_ProbeWriteValue(ctx,
+                                        L"Dll0508ProbeE6Valid",
+                                        (ctx->ProbeE6Ok &&
+                                         alps_is_alps_e6(ctx->ProbeE6)) ? L"1" : L"0");
+}
+#endif /* DLL0508_ENABLE_PROBE */

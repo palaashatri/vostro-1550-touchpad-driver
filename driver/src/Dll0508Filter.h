@@ -39,6 +39,15 @@
 #define DLL0508_EMIT_ABSOLUTE 0
 #endif
 
+/* Phase 2a probe: at connect time, run E6/E7/EC identification against
+ * the device (F5 disable -> probes -> EA -> F4 enable), capture reply
+ * bytes in the ISR hook, classify, and write results to the device
+ * registry key (Dll0508Probe* values) + DbgPrint. Default OFF; the
+ * shipped build is observe-only. See docs/PHASE2.md. */
+#ifndef DLL0508_ENABLE_PROBE
+#define DLL0508_ENABLE_PROBE 0
+#endif
+
 #define DLL0508_RING_SIZE 4096u /* power of two */
 #define DLL0508_RING_MASK (DLL0508_RING_SIZE - 1u)
 
@@ -64,10 +73,33 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     volatile LONG ObservedBytes;
     UCHAR Ring[DLL0508_RING_SIZE];
 
+    /* Protocol selected by probing (Phase 2a) or future code.
+     * ALPS_PROTO_UNKNOWN until then; transform stays inert while unknown. */
+    alps_proto_t Proto;
+
+#if DLL0508_ENABLE_PROBE
+    /* Probe state (Phase 2a). ProbeState: 0 idle, 1 collecting replies
+     * in the ISR hook, 2 done, 3 failed. Touched from ISR hook (collect)
+     * and the probe work item (PASSIVE); counters are interlocked. */
+    volatile LONG ProbeState;
+    volatile LONG ProbeReceived;
+    volatile LONG ProbeStarted;
+    LONG ProbeExpected;
+    KEVENT ProbeEvent;
+    UCHAR ProbeReply[3];
+    UCHAR ProbeE6[3];
+    UCHAR ProbeE7[3];
+    UCHAR ProbeEC[3];
+    BOOLEAN ProbeE6Ok;
+    BOOLEAN ProbeE7Ok;
+    BOOLEAN ProbeECOk;
+    WDFDEVICE DeviceHandle;
+    WDFWORKITEM ProbeWorkItem;
+#endif
+
 #if DLL0508_ENABLE_TRANSFORM
     /* ISR assembly/transform state. Touched only from the ISR hook,
      * which i8042prt serializes per mouse device. */
-    alps_proto_t Proto; /* ALPS_PROTO_UNKNOWN until probing sets it */
     UCHAR Packet[6];
     ULONG PacketLen;
     LONG PrevX;
@@ -78,6 +110,12 @@ typedef struct _DLL0508_FILTER_CONTEXT {
 } DLL0508_FILTER_CONTEXT, *PDLL0508_FILTER_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DLL0508_FILTER_CONTEXT, FilterGetData)
+
+typedef struct _DLL0508_PROBE_WORK_CONTEXT {
+    PDLL0508_FILTER_CONTEXT Ctx;
+} DLL0508_PROBE_WORK_CONTEXT, *PDLL0508_PROBE_WORK_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DLL0508_PROBE_WORK_CONTEXT, ProbeGetData)
 
 DRIVER_INITIALIZE DriverEntry;
 
@@ -94,6 +132,8 @@ BOOLEAN Dll0508Filter_IsrHook(
     PBOOLEAN ContinueProcessing,
     PMOUSE_STATE MouseState,
     PMOUSE_RESET_SUBSTATE ResetSubState);
+
+EVT_WDF_WORKITEM Dll0508Filter_EvtProbeWorkItem;
 
 VOID Dll0508Filter_ServiceCallback(
     PDEVICE_OBJECT DeviceObject,
