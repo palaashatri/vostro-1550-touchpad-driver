@@ -95,6 +95,7 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     BOOLEAN ProbeECOk;
     WDFDEVICE DeviceHandle;
     WDFWORKITEM ProbeWorkItem;
+    WCHAR ProbeInstanceId[256];
 #endif
 
 #if DLL0508_ENABLE_TRANSFORM

@@ -13,6 +13,9 @@
  * pointer behavior vs. the stock PS/2 path.
  */
 #include "Dll0508Filter.h"
+#define INITGUID /* emit DEVPKEY_* definitions in this TU (devpkey.h) */
+#include <devpkey.h>
+#include <devpropdef.h>
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
@@ -88,8 +91,20 @@ Dll0508Filter_EvtDeviceAdd(
 #if DLL0508_ENABLE_PROBE
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(device);
+        ULONG required = 0;
         ctx->DeviceHandle = device;
         KeInitializeEvent(&ctx->ProbeEvent, SynchronizationEvent, FALSE);
+        /* Capture instance ID now (physical device only available via
+         * DeviceInit here) for later registry diagnostics. */
+        (void)IoGetDevicePropertyData(
+            WdfFdoInitWdmGetPhysicalDevice(DeviceInit),
+            &DEVPKEY_Device_InstanceId,
+            LOCALE_NEUTRAL,
+            0, /* DEVPROPNT_GENERAL (not defined in 26100 headers) */
+            sizeof(ctx->ProbeInstanceId),
+            ctx->ProbeInstanceId,
+            &required,
+            NULL);
         {
             WDF_WORKITEM_CONFIG workConfig;
             WDF_OBJECT_ATTRIBUTES workAttributes;
@@ -566,16 +581,47 @@ Dll0508Filter_ProbeWriteValue(
     _In_ PCWSTR ValueData
     )
 {
-    WDFKEY key = NULL;
+    /*
+     * Writes via an explicit ZwOpenKey on the full Device Parameters
+     * path (built from the device instance ID). The earlier
+     * WdfDeviceOpenRegistryKey(WDF_REGKEY_DEVICE_SUBKEY) version
+     * produced no visible values on hardware (key-type ambiguity), so
+     * diagnostics now bypass it. Best-effort: failures only affect
+     * diagnostics, never probe control flow.
+     */
+    OBJECT_ATTRIBUTES attributes;
+    UNICODE_STRING keyPath;
     UNICODE_STRING name;
+    HANDLE keyHandle = NULL;
     NTSTATUS status;
     ULONG lengthChars = 0;
+    WCHAR fullPath[512];
+    ULONG pos = 0;
+    ULONG i;
+    static const WCHAR prefix[] =
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\";
+    static const WCHAR suffix[] = L"\\Device Parameters";
 
-    status = WdfDeviceOpenRegistryKey(Ctx->DeviceHandle,
-                                      WDF_REGKEY_DEVICE_SUBKEY,
-                                      KEY_SET_VALUE,
-                                      NULL,
-                                      &key);
+    if (Ctx->ProbeInstanceId[0] == L'\0') {
+        return STATUS_UNSUCCESSFUL;
+    }
+    for (i = 0; prefix[i] != L'\0' && pos + 1 < ARRAYSIZE(fullPath); i++) {
+        fullPath[pos++] = prefix[i];
+    }
+    for (i = 0; Ctx->ProbeInstanceId[i] != L'\0' && pos + 1 < ARRAYSIZE(fullPath); i++) {
+        fullPath[pos++] = Ctx->ProbeInstanceId[i];
+    }
+    for (i = 0; suffix[i] != L'\0' && pos + 1 < ARRAYSIZE(fullPath); i++) {
+        fullPath[pos++] = suffix[i];
+    }
+    fullPath[pos] = L'\0';
+    RtlInitUnicodeString(&keyPath, fullPath);
+    InitializeObjectAttributes(&attributes,
+                               &keyPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL,
+                               NULL);
+    status = ZwOpenKey(&keyHandle, KEY_SET_VALUE, &attributes);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -583,14 +629,38 @@ Dll0508Filter_ProbeWriteValue(
     while (ValueData[lengthChars] != L'\0') {
         lengthChars++;
     }
-    status = ZwSetValueKey(WdfRegistryWdmGetHandle(key),
+    status = ZwSetValueKey(keyHandle,
                            &name,
                            0,
                            REG_SZ,
                            (PVOID)ValueData,
                            (lengthChars + 1) * sizeof(WCHAR));
-    WdfRegistryClose(key);
+    ZwClose(keyHandle);
     return status;
+}
+
+static VOID
+Dll0508Filter_ProbeStage(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR Stage,
+    _In_ NTSTATUS Status
+    )
+{
+    WCHAR statusText[16];
+
+    Dll0508Filter_CopyWide(statusText, ARRAYSIZE(statusText), L"00000000");
+    {
+        static const WCHAR hexDigits[] = L"0123456789abcdef";
+        ULONG value = (ULONG)Status;
+        int i;
+        for (i = 7; i >= 0; i--) {
+            statusText[7 - i] = hexDigits[(value >> (i * 4)) & 0xF];
+            /* note: fills from most-significant nibble */
+        }
+        statusText[8] = L'\0';
+    }
+    (void)Dll0508Filter_ProbeWriteValue(Ctx, L"Dll0508ProbeStage", Stage);
+    (void)Dll0508Filter_ProbeWriteValue(Ctx, L"Dll0508ProbeStatus", statusText);
 }
 
 VOID
@@ -608,25 +678,40 @@ Dll0508Filter_EvtProbeWorkItem(
     alps_proto_t proto;
 
     DLL0508_DBG(("Dll0508Filter: probe start\n"));
-    if (NT_SUCCESS(Dll0508Filter_SendByteSync(ctx, 0xF5))) {
-        ctx->ProbeE6Ok = Dll0508Filter_ProbeEntry(ctx,
-                                                  e6Probe,
-                                                  ARRAYSIZE(e6Probe),
-                                                  3,
-                                                  ctx->ProbeE6);
-        ctx->ProbeE7Ok = Dll0508Filter_ProbeEntry(ctx,
-                                                  e7Probe,
-                                                  ARRAYSIZE(e7Probe),
-                                                  3,
-                                                  ctx->ProbeE7);
-        ctx->ProbeECOk = Dll0508Filter_ProbeEntry(ctx,
-                                                  ecProbe,
-                                                  ARRAYSIZE(ecProbe),
-                                                  3,
-                                                  ctx->ProbeEC);
-        (void)Dll0508Filter_SendByteSync(ctx, 0xEA);
-        anyOk = ctx->ProbeE6Ok || ctx->ProbeE7Ok || ctx->ProbeECOk;
+    Dll0508Filter_ProbeStage(ctx, L"workitem-enter", STATUS_SUCCESS);
+    {
+        NTSTATUS f5Status = Dll0508Filter_SendByteSync(ctx, 0xF5);
+        Dll0508Filter_ProbeStage(ctx, L"after-f5", f5Status);
+        if (NT_SUCCESS(f5Status)) {
+            ctx->ProbeE6Ok = Dll0508Filter_ProbeEntry(ctx,
+                                                      e6Probe,
+                                                      ARRAYSIZE(e6Probe),
+                                                      3,
+                                                      ctx->ProbeE6);
+            Dll0508Filter_ProbeStage(ctx, L"after-e6",
+                                     ctx->ProbeE6Ok ? STATUS_SUCCESS
+                                                    : STATUS_UNSUCCESSFUL);
+            ctx->ProbeE7Ok = Dll0508Filter_ProbeEntry(ctx,
+                                                      e7Probe,
+                                                      ARRAYSIZE(e7Probe),
+                                                      3,
+                                                      ctx->ProbeE7);
+            Dll0508Filter_ProbeStage(ctx, L"after-e7",
+                                     ctx->ProbeE7Ok ? STATUS_SUCCESS
+                                                    : STATUS_UNSUCCESSFUL);
+            ctx->ProbeECOk = Dll0508Filter_ProbeEntry(ctx,
+                                                      ecProbe,
+                                                      ARRAYSIZE(ecProbe),
+                                                      3,
+                                                      ctx->ProbeEC);
+            Dll0508Filter_ProbeStage(ctx, L"after-ec",
+                                     ctx->ProbeECOk ? STATUS_SUCCESS
+                                                    : STATUS_UNSUCCESSFUL);
+            (void)Dll0508Filter_SendByteSync(ctx, 0xEA);
+            anyOk = ctx->ProbeE6Ok || ctx->ProbeE7Ok || ctx->ProbeECOk;
+        }
     }
+    Dll0508Filter_ProbeStage(ctx, L"before-f4", STATUS_SUCCESS);
     /* Always re-enable the device, even if probing failed midway. */
     (void)Dll0508Filter_SendByteSync(ctx, 0xF4);
 
@@ -634,6 +719,7 @@ Dll0508Filter_EvtProbeWorkItem(
                           ctx->ProbeECOk ? ctx->ProbeEC : NULL);
     ctx->Proto = proto;
     InterlockedExchange(&ctx->ProbeState, anyOk ? 2 : 3);
+    Dll0508Filter_ProbeStage(ctx, L"done", STATUS_SUCCESS);
 
     DLL0508_DBG(("Dll0508Filter: probe E6ok=%d %02x %02x %02x | "
                  "E7ok=%d %02x %02x %02x | ECok=%d %02x %02x %02x | proto=%d\n",
