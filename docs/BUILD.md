@@ -113,6 +113,23 @@ offline registry hive
 `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\DLL0508\...`, delete the
 `UpperFilters` value (or set it back to `ApfiltrService`), and reboot.
 
+## Hardware validation log (2026-12-13, Dell Vostro 1550)
+
+- Built with MSVC 14.44 + WDK 26100 (`driver/build.cmd`), KMDF 1.31 stub
+  (`FxDriverEntry`), clean at `/W4` (only benign WDK-header C4324).
+- Test-signed (SHA256, `inf2cat /os:10_VB_X64,10_GE_X64`, sign `.sys` →
+  catalog → sign `.cat`); certificate trusted machine-wide; test-signing
+  enabled (legacy BIOS — no Secure Boot conflict).
+- `pnputil /add-driver` published `oem10.inf` (exit 3010 = reboot needed);
+  after reboot: stack `mouclass → Dll0508Filter → i8042prt → ACPI`,
+  service `RUNNING`, device OK. **Basic movement + clicks verified by
+  the machine owner.** Two-finger/edge scrolling and gestures do not work
+  in this observe-only build — expected: they require the vendor filter's
+  extended device mode (Phase 2 probe/transform in `docs/ARCHITECTURE.md`).
+- Rollback: package deleted, `UpperFilters` restored to
+  `ApfiltrService`, vendor `oem3.inf` confirmed in store, test-signing
+  turned off. Running stack flips back after the rollback reboot.
+
 ## Decoder tests (no WDK needed)
 
 ```bat

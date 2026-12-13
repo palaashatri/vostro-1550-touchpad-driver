@@ -25,7 +25,7 @@ port driver as the function driver.
 | Vendor packet layouts (GP 6-byte + MT/PinnacleAG) | ✅ Transcribed from decompilation — `docs/PROTOCOL.md` |
 | KMDF filter driver | ✅ v0.1 **observe-only**: hooks the i8042prt extension points, logs raw bytes, changes no input behavior. Built with MSVC + WDK 26100 (KMDF 1.31), test-signed |
 | Runtime probing (E6/E7/EC) + packet transform | 📐 Next phase — designed, classifier implemented, commands not yet sent |
-| On-hardware install validation | ⏳ Package ready (`installer/`); test-sign + reboot + install/rollback procedure in `docs/BUILD.md` |
+| On-hardware install validation | ✅ Validated 2026-12-13 on the Vostro 1550: test-signed install loads (`mouclass → Dll0508Filter → i8042prt`), basic movement/clicks pass through; gestures/scrolling absent in observe mode (by design — they need Phase 2). Rollback restores the vendor stack. Details in `docs/BUILD.md` |
 
 v0.1 is intentionally observe-only: installing it must not change pointer
 behavior vs. stock. Transforming packets before the device's runtime mode is

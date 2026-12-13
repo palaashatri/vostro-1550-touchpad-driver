@@ -154,3 +154,7 @@ completion when signature byte 3 ∉ {0x89,0x8a}) was not read.
   `tests/packet_tests.c`).
 - Vendor-mode layouts above: REA/Ghidra decompilation evidence only;
   no hardware capture yet. See `docs/REA-ANALYSIS.md`.
+- Hardware (2026-12-13): observe-only filter validated live (loads,
+  basic input passes, gestures absent by design). Runtime signature
+  bytes (devExt+0x101..0x103 on a DLL0508 unit) still unobserved —
+  Phase 2 probe needed. See `docs/BUILD.md` validation log.
