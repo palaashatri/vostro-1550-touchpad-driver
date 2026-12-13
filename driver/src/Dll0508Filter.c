@@ -13,9 +13,19 @@
  * pointer behavior vs. the stock PS/2 path.
  */
 #include "Dll0508Filter.h"
-#define INITGUID /* emit DEVPKEY_* definitions in this TU (devpkey.h) */
-#include <devpkey.h>
 #include <devpropdef.h>
+
+/*
+ * DEVPKEY_Device_InstanceId defined locally (GUID bytes from devpkey.h
+ * line 86) instead of via INITGUID: an INITGUID-emitted definition can
+ * land in the INIT section, which is discarded after DriverEntry,
+ * while EvtDeviceAdd (PAGE) references it later. A file-local static
+ * const in .rdata/PAGE-adjacent data avoids that class of bug.
+ */
+static const DEVPROPKEY Dll0508DevpropInstanceId = {
+    { 0x78c34fc8, 0x104a, 0x4aca, { 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 } },
+    256 /* DEVPROP_TYPE_STRING pid */
+};
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
@@ -98,7 +108,7 @@ Dll0508Filter_EvtDeviceAdd(
          * DeviceInit here) for later registry diagnostics. */
         (void)IoGetDevicePropertyData(
             WdfFdoInitWdmGetPhysicalDevice(DeviceInit),
-            &DEVPKEY_Device_InstanceId,
+            &Dll0508DevpropInstanceId,
             LOCALE_NEUTRAL,
             0, /* DEVPROPNT_GENERAL (not defined in 26100 headers) */
             sizeof(ctx->ProbeInstanceId),
@@ -476,12 +486,15 @@ Dll0508Filter_SendByteSync(
     WDFIOTARGET target = WdfDeviceGetIoTarget(Ctx->DeviceHandle);
 
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, buffer, sizeof(buffer));
-    return WdfIoTargetSendInternalIoctlOthersSynchronously(
+    /* NOT the "Others" variant: that maps to Other.Argument1, a
+     * different IRP union offset than DeviceIoControl.Type3InputBuffer
+     * which i8042prt reads. The standard internal-ioctl synchronous
+     * send sets Type3InputBuffer + InputBufferLength correctly. */
+    return WdfIoTargetSendInternalIoctlSynchronously(
         target,
         NULL,
         IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER,
         &descriptor,
-        NULL,
         NULL,
         NULL,
         NULL);
