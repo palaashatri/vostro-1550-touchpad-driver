@@ -1,0 +1,34 @@
+<#
+.SYNOPSIS
+    Builds the release zip: installer scripts + signed driver package
+    + docs. Used locally and by the GitLab `package-release` job.
+
+.EXAMPLE
+    .\tools\make-release.ps1 -Version v0.1.0
+#>
+param([string]$Version = 'v0.1.0')
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$pkgSrc = Join-Path $root 'tools\build-check\pkg'
+$stage = Join-Path $root "release\staging-$Version"
+$zip = Join-Path $root "release\vostro-1550-touchpad-driver-$Version.zip"
+
+if (-not (Test-Path (Join-Path $pkgSrc 'Dll0508Filter.cat'))) {
+    throw "Driver package not built/signed first: $pkgSrc (run driver\build.cmd + signing, see docs\BUILD.md)"
+}
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path `
+    (Join-Path $stage 'installer'), (Join-Path $stage 'driver-pkg'), `
+    (Join-Path $stage 'docs') | Out-Null
+
+Copy-Item (Join-Path $root 'installer\*') (Join-Path $stage 'installer') -Force
+Copy-Item (Join-Path $pkgSrc '*') (Join-Path $stage 'driver-pkg') -Force
+Copy-Item (Join-Path $root 'docs\*') (Join-Path $stage 'docs') -Force
+Copy-Item (Join-Path $root 'README.md'), (Join-Path $root 'LICENSE') $stage -Force
+
+New-Item -ItemType Directory -Force -Path (Split-Path $zip -Parent) | Out-Null
+if (Test-Path $zip) { Remove-Item $zip -Force }
+tar.exe -a -cf $zip -C $stage .
+Write-Host "Release package: $zip"
+Get-Item $zip | Select-Object Name, Length

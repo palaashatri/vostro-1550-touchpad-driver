@@ -1,0 +1,72 @@
+# GitLab CI pipeline for the Dell Touchpad (DLL0508) driver.
+#
+# IMPORTANT runner requirement: building a KMDF driver needs a Windows
+# runner with Visual Studio 2022 + Windows SDK/WDK 26100 installed.
+# GitLab SaaS shared runners do not provide Windows builders - register
+# a self-hosted Windows runner tagged `windows` (see README) or mirror
+# this repo to GitLab and attach such a runner. On GitHub this file is
+# inert; it takes effect when the project is imported/mirrored to GitLab.
+
+stages:
+  - build
+  - test
+  - package
+  - release
+
+variables:
+  # Self-hosted Windows runner with VS2022 Build Tools + WDK 26100.
+  WINDOWS_RUNNER_TAG: "windows"
+
+build-driver:
+  stage: build
+  tags: ["$WINDOWS_RUNNER_TAG"]
+  script:
+    - 'call driver\build.cmd'
+    - 'copy tools\build-check\pkg\Dll0508Filter.sys bin\'
+    - 'copy tools\build-check\pkg\Dll0508Filter.inf bin\'
+    # inf2cat requires the .inf/.sys pair in the package dir:
+    - '"%KITSROOT%\bin\10.0.26100.0\x86\inf2cat.exe" /driver:bin /os:10_VB_X64,10_GE_X64 /uselocaltime'
+  artifacts:
+    paths: [bin/]
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+test-decoder:
+  stage: test
+  tags: ["$WINDOWS_RUNNER_TAG"]
+  script:
+    - 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64'
+    - 'cl /nologo /W4 /WX tests\packet_tests.c /Fe:packet_tests.exe'
+    - 'packet_tests.exe'
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
+
+package-release:
+  stage: package
+  tags: ["$WINDOWS_RUNNER_TAG"]
+  needs: [build-driver]
+  script:
+    - 'powershell -ExecutionPolicy Bypass -File tools\make-release.ps1 -Version %CI_COMMIT_TAG%'
+  artifacts:
+    paths: [release/]
+    expire_in: 1 month
+  rules:
+    - if: $CI_COMMIT_TAG
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  needs:
+    - job: package-release
+      artifacts: true
+  script:
+    - |
+      release-cli create --name "Release $CI_COMMIT_TAG" --tag-name "$CI_COMMIT_TAG" \
+        --assets-link "{\"name\":\"Driver package (signed test build)\",\"url\":\"$CI_PROJECT_URL/-/jobs/$CI_JOB_ID/artifacts/file/release/vostro-1550-touchpad-driver-$CI_COMMIT_TAG.zip\"}"
+  rules:
+    - if: $CI_COMMIT_TAG

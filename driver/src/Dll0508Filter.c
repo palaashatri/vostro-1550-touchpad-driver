@@ -155,8 +155,9 @@ Dll0508Filter_EvtIoInternalDeviceControl(
         break;
     }
     case IOCTL_INTERNAL_MOUSE_DISCONNECT:
-        /* Matches the documented filter-driver lifecycle: mouclass
-         * owns disconnect; keep forwarding behavior unchanged. */
+        /* Mouclass owns disconnect; fail the request rather than
+         * forwarding it (same lifecycle choice as Microsoft's
+         * Moufiltr sample). */
         status = STATUS_NOT_IMPLEMENTED;
         break;
     case IOCTL_INTERNAL_I8042_HOOK_MOUSE: {
@@ -200,7 +201,7 @@ Dll0508Filter_IsrHook(
     _In_ PUCHAR DataByte,
     _Inout_ PBOOLEAN ContinueProcessing,
     _In_ PMOUSE_STATE MouseState,
-    _Inout_ PMOUSE_RESET_SUBSTATE ResetSubState
+    _In_ PMOUSE_RESET_SUBSTATE ResetSubState
     )
 {
     PDLL0508_FILTER_CONTEXT ctx = (PDLL0508_FILTER_CONTEXT)Context;
@@ -247,7 +248,8 @@ Dll0508Filter_IsrHook(
      * responses also arrive as data bytes, and consuming them here
      * would corrupt the probe.
      */
-    if (ctx->Proto != ALPS_PROTO_UNKNOWN && DataByte != NULL &&
+    if (ctx->Proto != ALPS_PROTO_UNKNOWN &&
+        ctx->Proto <= ALPS_PROTO_V8 && DataByte != NULL &&
         CurrentInput != NULL && ctx->QueueMousePacket != NULL) {
         alps_packet_t pkt;
         USHORT flags = 0;
@@ -268,7 +270,9 @@ Dll0508Filter_IsrHook(
                     CurrentInput->LastX =
                         (LONG)((pkt.x * 0xFFFFu) / xMax);
                     CurrentInput->LastY =
-                        (LONG)(((yMax - pkt.y) * 0xFFFFu) / yMax);
+                        (LONG)(((yMax -
+                                 (pkt.y <= yMax ? pkt.y : yMax)) *
+                                0xFFFFu) / yMax);
                     flags = MOUSE_MOVE_ABSOLUTE;
                 } else {
                     CurrentInput->LastX = 0;
@@ -354,9 +358,10 @@ Dll0508Filter_ServiceCallback(
     )
 {
     WDFDEVICE device = WdfWdmDeviceGetWdfDeviceHandle(DeviceObject);
-    PDLL0508_FILTER_CONTEXT ctx = FilterGetData(device);
+    PDLL0508_FILTER_CONTEXT ctx =
+        (device != NULL) ? FilterGetData(device) : NULL;
 
-    if (ctx->UpperConnectData.ClassService == NULL) {
+    if (ctx == NULL || ctx->UpperConnectData.ClassService == NULL) {
         /* No saved connection (should not happen in normal flow):
          * consume the packets so mouclass does not spin on them. */
         *InputDataConsumed = (ULONG)(InputDataEnd - InputDataStart);

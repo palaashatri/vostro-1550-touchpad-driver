@@ -17,3 +17,6 @@ evidence/decompiled-apfiltr/
 *.obj
 *.pdb
 x64/
+
+# Release packaging output (built by tools/make-release.ps1)
+release/
