@@ -6,7 +6,7 @@
     Log: tools\probe-install.log
 #>
 $root = 'C:\Users\dellwithit\Documents\Default Project\dell-touchpad-driver'
-$pkg  = "$root\tools\build-check\pkg-probe"
+$pkg  = "$root\tools\build-check\pkg-probe-build\pkg"
 $id   = 'ACPI\DLL0508\4&2FABCE83&0'
 
 Start-Transcript -Path "$root\tools\probe-install.log" -Force

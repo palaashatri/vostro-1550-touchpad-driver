@@ -4,7 +4,7 @@
     Log: tools\probe-reinstall.log
 #>
 $root = 'C:\Users\dellwithit\Documents\Default Project\dell-touchpad-driver'
-$pkg  = "$root\tools\build-check\pkg-probe"
+$pkg  = "$root\tools\build-check\pkg-probe-build\pkg"
 
 Start-Transcript -Path "$root\tools\probe-reinstall.log" -Force
 Write-Host "Probe reinstall started $(Get-Date -Format o)"

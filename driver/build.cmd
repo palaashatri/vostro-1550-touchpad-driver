@@ -7,13 +7,18 @@ set VER=10.0.26100.0
 set KMDF=1.31
 set ROOT=%~dp0..
 set OUT=%ROOT%\tools\build-check
+set EXTRA=
+if "%DLL0508_PROBE%"=="1" (
+  set EXTRA=/DDLL0508_ENABLE_PROBE=1
+  set OUT=%ROOT%\tools\build-check\pkg-probe-build
+)
 if not exist "%KITS%\Lib\wdf\kmdf\x64\%KMDF%\WdfDriverEntry.lib" echo MISSING WdfDriverEntry.lib & exit /b 11
 if not exist "%KITS%\Include\wdf\kmdf\%KMDF%\wdf.h" echo MISSING wdf.h & exit /b 12
 if not exist "%OUT%\pkg" mkdir "%OUT%\pkg"
 
 cl.exe /c /nologo /W4 /O2 /GR- /kernel /GS /Zp8 /GF /Gy /Oi ^
   /D_WIN64 /D_AMD64_ /DAMD64 /DWINNT=1 /D_WIN32_WINNT=0x0A00 ^
-  /DNTDDI_VERSION=0x0A000008 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=31 ^
+  /DNTDDI_VERSION=0x0A000008 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=31 %EXTRA% ^
   /I"%KITS%\Include\%VER%\km" /I"%KITS%\Include\%VER%\km\crt" ^
   /I"%KITS%\Include\%VER%\shared" /I"%KITS%\Include\wdf\kmdf\%KMDF%" ^
   /Fo"%OUT%\Dll0508Filter.obj" "%ROOT%\driver\src\Dll0508Filter.c"
