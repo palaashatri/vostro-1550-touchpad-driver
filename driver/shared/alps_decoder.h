@@ -1,0 +1,255 @@
+/*
+ * alps_decoder.h - ALPS PS/2 touchpad packet decoding (shared logic).
+ *
+ * Clean-room implementation written from the public Linux kernel ALPS
+ * protocol documentation and drivers/input/mouse/alps.c packet layouts
+ * (kernel.org "ALPS touchpad protocol" docs, sections 1.5-1.14).
+ * Hardware packet layouts are functional facts needed for
+ * interoperability; no vendor code is reproduced here.
+ *
+ * This header uses only <stdint.h> types so the same code can be
+ * compiled into the kernel filter driver and into the user-mode unit
+ * tests (tests/packet_tests.c).
+ *
+ * IMPORTANT: the decoder selected for a device must come from runtime
+ * probing (alps_classify() below, fed with E6/E7/EC responses), exactly
+ * as the kernel's alps_identify()/alps_set_protocol() selects it. The
+ * ACPI ID DLL0508 alone does not determine a protocol version.
+ */
+#ifndef ALPS_DECODER_H
+#define ALPS_DECODER_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    ALPS_PROTO_UNKNOWN = 0,
+    ALPS_PROTO_V1,          /* 6-byte absolute, 1023x767 reported range */
+    ALPS_PROTO_V2,          /* 6-byte absolute, DualPoint/interleaved variants */
+    ALPS_PROTO_V2_INTERLEAVED,
+    ALPS_PROTO_V3,          /* "Pinnacle": 6-byte position + bitmap packets */
+    ALPS_PROTO_V4,          /* 8-byte variant with bitmap fragments */
+    ALPS_PROTO_V5,          /* "Dolphin" family */
+    ALPS_PROTO_V7,
+    ALPS_PROTO_V8
+} alps_proto_t;
+
+typedef enum {
+    ALPS_PACKET_INVALID = 0,
+    ALPS_PACKET_POSITION,   /* absolute x/y + pressure + pad buttons */
+    ALPS_PACKET_BITMAP,     /* v3 semi-MT bitmap packet */
+    ALPS_PACKET_TRACKSTICK  /* v3 trackstick packet (p[5] == 0x3f) */
+} alps_packet_kind_t;
+
+typedef struct {
+    alps_packet_kind_t kind;
+    uint32_t x;             /* raw device coordinates */
+    uint32_t y;
+    uint32_t z;             /* pressure (v1/v2/v3 position packets) */
+    uint32_t button_left : 1;
+    uint32_t button_middle : 1;
+    uint32_t button_right : 1;
+    uint32_t finger_down : 1;   /* v1/v2: 'fin' bit */
+    uint32_t gesture : 1;       /* v1/v2: 'ges' bit (hardware tap) */
+    uint32_t multi_touch : 1;   /* v3: 'mt' bit on position packet */
+    uint32_t fingers;           /* v3 bitmap: 1..4 */
+    uint32_t x_map;             /* v3 bitmap coordinates */
+    uint32_t y_map;
+} alps_packet_t;
+
+/* Reported coordinate maxima per protocol (kernel ABS ranges). */
+static const struct { uint32_t x_max; uint32_t y_max; } alps_proto_range[9] = {
+    {0, 0},          /* UNKNOWN */
+    {1023, 767},     /* V1 */
+    {1023, 767},     /* V2 */
+    {1023, 767},     /* V2_INTERLEAVED */
+    {2000, 1400},    /* V3 */
+    {2000, 1400},    /* V4 */
+    {2000, 1400},    /* V5 */
+    {4095, 2047},    /* V7 */
+    {0, 0}           /* V8: device-specific, read at runtime */
+};
+
+/*
+ * alps_is_alps_e6 - validate the E8-E6-E6-E6-E9 identification reply.
+ * Kernel check: (e6[0]&0xf8)==0 && e6[1]==0 && (e6[2]==10 || e6[2]==100).
+ * Low 3 bits of e6[0] are button presses in this reply.
+ */
+static inline int alps_is_alps_e6(const uint8_t e6[3])
+{
+    return ((e6[0] & 0xf8) == 0) && (e6[1] == 0) &&
+           ((e6[2] == 10) || (e6[2] == 100));
+}
+
+/*
+ * alps_classify - select protocol from E7 signature and EC command-mode
+ * reply, mirroring the fallback identification in the kernel's
+ * alps_identify(). Returns ALPS_PROTO_UNKNOWN when the evidence is not
+ * conclusive; callers must then fall back to plain PS/2 relative mode
+ * (pass-through) rather than guessing a decoder.
+ *
+ * e7/ec may be NULL if that probe was not performed.
+ */
+static inline alps_proto_t alps_classify(const uint8_t *e7, const uint8_t *ec)
+{
+    /* Known E7 signatures from the kernel model table (examples only;
+     * none of these is evidence for any specific Dell ACPI ID). */
+    if (e7 && e7[0] == 0x73 && e7[1] == 0x02 && e7[2] == 0x50)
+        return ALPS_PROTO_V2;
+    if (e7 && e7[0] == 0x62 && e7[1] == 0x02 && e7[2] == 0x14)
+        return ALPS_PROTO_V2_INTERLEAVED;
+
+    if (e7 && e7[0] == 0x73 && e7[1] == 0x02 && e7[2] == 0x64 &&
+        ec && ec[2] == 0x8a)
+        return ALPS_PROTO_V4;
+    if (e7 && e7[0] == 0x73 && e7[1] == 0x03 && e7[2] == 0x50 &&
+        ec && ec[0] == 0x73 && (ec[1] == 0x01 || ec[1] == 0x02))
+        return ALPS_PROTO_V5;
+    if (e7 && e7[0] == 0x73 && e7[1] == 0x03 &&
+        (e7[2] == 0x14 || e7[2] == 0x28))
+        return ALPS_PROTO_V8;
+
+    if (ec) {
+        if (ec[0] == 0x88 && ec[1] == 0x08)
+            return ALPS_PROTO_V3;                    /* Rushmore */
+        if (ec[0] == 0x88 && ec[1] == 0x07 &&
+            ec[2] >= 0x90 && ec[2] <= 0x9d)
+            return ALPS_PROTO_V3;                    /* Pinnacle */
+        if (ec[0] == 0x88 && (ec[1] == 0xb0 || ec[1] == 0xc0))
+            return ALPS_PROTO_V7;
+    }
+    return ALPS_PROTO_UNKNOWN;
+}
+
+/* Sync check helpers. Bytes 1..5 of every ALPS packet have bit7 clear. */
+static inline int alps_bytes_1_to_5_clear(const uint8_t p[6])
+{
+    int i;
+    for (i = 1; i < 6; i++)
+        if (p[i] & 0x80)
+            return 0;
+    return 1;
+}
+
+/* v1 6-byte absolute packet (sync: (p0 & 0xf8) == 0x88). */
+static inline int alps_decode_v1(const uint8_t p[6], alps_packet_t *out)
+{
+    if ((p[0] & 0xf8) != 0x88 || !alps_bytes_1_to_5_clear(p))
+        return 0;
+    out->kind = ALPS_PACKET_POSITION;
+    out->x = p[1] | ((p[0] & 0x07) << 7);
+    out->y = p[4] | ((p[3] & 0x07) << 7);
+    out->z = p[5] & 0x7f;
+    out->button_left = (p[2] & 0x10) != 0;
+    out->button_right = (p[2] & 0x08) != 0;
+    out->button_middle = 0;
+    out->finger_down = (p[2] & 0x02) != 0;
+    out->gesture = (p[2] & 0x01) != 0;
+    out->multi_touch = 0;
+    out->fingers = 0;
+    out->x_map = out->y_map = 0;
+    return 1;
+}
+
+/* v2 6-byte absolute packet (sync: (p0 & 0x88) == 0x88). */
+static inline int alps_decode_v2(const uint8_t p[6], alps_packet_t *out)
+{
+    if ((p[0] & 0x88) != 0x88 || !alps_bytes_1_to_5_clear(p))
+        return 0;
+    out->kind = ALPS_PACKET_POSITION;
+    out->x = p[1] | ((p[2] & 0x78) << 4);
+    out->y = p[4] | ((p[3] & 0x70) << 3);
+    out->z = p[5] & 0x7f;
+    out->button_left = (p[3] & 0x01) != 0;
+    out->button_right = (p[3] & 0x02) != 0;
+    out->button_middle = (p[3] & 0x04) != 0;
+    out->gesture = (p[2] & 0x01) != 0;
+    out->finger_down = (p[2] & 0x02) != 0;
+    out->multi_touch = 0;
+    out->fingers = 0;
+    out->x_map = out->y_map = 0;
+    return 1;
+}
+
+/*
+ * v3 ("Pinnacle") 6-byte packets (sync: (p0 & 0x8f) == 0x8f):
+ *  - p0 bit6 set        -> bitmap (semi-MT) packet
+ *  - p5 == 0x3f         -> trackstick packet (layout not decoded here)
+ *  - otherwise          -> position packet
+ */
+static inline int alps_decode_v3(const uint8_t p[6], alps_packet_t *out)
+{
+    if ((p[0] & 0x8f) != 0x8f || !alps_bytes_1_to_5_clear(p))
+        return 0;
+
+    if (p[0] & 0x40) {
+        out->kind = ALPS_PACKET_BITMAP;
+        out->fingers = (p[5] & 0x03) + 1;
+        out->x_map = ((p[4] & 0x7e) << 8) | ((p[1] & 0x7f) << 2) |
+                     ((p[0] & 0x30) >> 4);
+        out->y_map = ((p[3] & 0x70) << 4) | ((p[2] & 0x7f) << 1) |
+                     (p[4] & 0x01);
+        out->x = out->y = out->z = 0;
+        out->button_left = out->button_middle = out->button_right = 0;
+        out->finger_down = out->gesture = 0;
+        out->multi_touch = 1;
+        return 1;
+    }
+
+    if (p[5] == 0x3f) {
+        out->kind = ALPS_PACKET_TRACKSTICK;
+        out->x = out->y = out->z = 0;
+        out->button_left = out->button_middle = out->button_right = 0;
+        out->finger_down = out->gesture = out->multi_touch = 0;
+        out->fingers = 0;
+        out->x_map = out->y_map = 0;
+        return 1;
+    }
+
+    out->kind = ALPS_PACKET_POSITION;
+    out->x = ((p[1] & 0x7f) << 4) | ((p[4] & 0x30) >> 2) |
+             ((p[0] & 0x30) >> 4);
+    out->y = ((p[2] & 0x7f) << 4) | (p[4] & 0x0f);
+    out->z = p[5] & 0x7f;
+    out->button_left = (p[3] & 0x01) != 0;    /* pad buttons: bits 0..2 */
+    out->button_right = (p[3] & 0x02) != 0;
+    out->button_middle = (p[3] & 0x04) != 0;
+    out->multi_touch = (p[4] & 0x40) != 0;
+    out->finger_down = out->gesture = 0;
+    out->fingers = 0;
+    out->x_map = out->y_map = 0;
+    return 1;
+}
+
+/*
+ * alps_decode - decode one packet with the decoder selected by probing.
+ * Protocols without a decoder here (V4/V5/V7/V8 and the capture-only
+ * PinnacleAG 9-byte mode) return 0 so the caller can pass PS/2 bytes
+ * through untouched instead of misinterpreting them.
+ */
+static inline int alps_decode(alps_proto_t proto, const uint8_t *p,
+                              uint32_t len, alps_packet_t *out)
+{
+    if (!p || !out || len < 6)
+        return 0;
+    switch (proto) {
+    case ALPS_PROTO_V1:
+        return alps_decode_v1(p, out);
+    case ALPS_PROTO_V2:
+    case ALPS_PROTO_V2_INTERLEAVED:
+        return alps_decode_v2(p, out);
+    case ALPS_PROTO_V3:
+        return alps_decode_v3(p, out);
+    default:
+        return 0;
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ALPS_DECODER_H */

@@ -1,0 +1,80 @@
+; Dll0508Filter.inf
+;
+; Open-source KMDF upper filter for the Dell Touchpad
+; (ACPI\DLL0508, Alps Electric) found on the Dell Vostro 1550.
+;
+; Installs as UpperFilters over the Microsoft i8042prt PS/2 mouse
+; function driver (Include=msmouse.inf / Needs=PS2_Inst), in the same
+; stack position as the vendor ApfiltrService filter. Matching is by
+; exact hardware ID ACPI\DLL0508 only - never a generic *PNP0F13 match,
+; so no other PS/2 mouse is captured.
+;
+; NOTE: no PnpLockdown=1 - this package is intended for test-signed
+; development installs. Production distribution requires Hardware Dev
+; Center signing (see docs/BUILD.md).
+
+[Version]
+Signature="$Windows NT$"
+Provider=%Provider%
+Class=Mouse
+ClassGUID={4D36E96F-E325-11CE-BFC1-08002BE10318}
+DriverVer=12/13/2026,1.0.0.0
+CatalogFile=Dll0508Filter.cat
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%DiskId1%,,,
+
+[SourceDisksFiles]
+Dll0508Filter.sys=1
+
+[Manufacturer]
+%Mfg%=Standard,NTamd64.10.0...19041
+
+[Standard.NTamd64.10.0...19041]
+%DeviceDesc%=Dll0508Filter_Inst,ACPI\DLL0508
+
+[Dll0508Filter_Inst.NT]
+Include=msmouse.inf
+Needs=PS2_Inst
+CopyFiles=Dll0508Filter_CopyFiles
+
+[Dll0508Filter_CopyFiles]
+Dll0508Filter.sys
+
+[Dll0508Filter_Inst.NT.Services]
+AddService=Dll0508Filter,,Dll0508Filter_Service_Inst
+Include=msmouse.inf
+Needs=PS2_Inst.Services
+
+[Dll0508Filter_Service_Inst]
+DisplayName=%SvcDesc%
+ServiceType=1
+StartType=3
+ErrorControl=0
+ServiceBinary=%13%\Dll0508Filter.sys
+
+[Dll0508Filter_Inst.NT.HW]
+AddReg=Dll0508Filter_Hw_AddReg
+Include=msmouse.inf
+Needs=PS2_Inst.HW
+
+[Dll0508Filter_Hw_AddReg]
+HKR,,"UpperFilters",0x00010000,"Dll0508Filter"
+
+[Dll0508Filter_Inst.NT.Wdf]
+KmdfService=Dll0508Filter,Dll0508Filter_WdfSect
+
+[Dll0508Filter_WdfSect]
+; Must match the KMDF version the driver was built against.
+; 1.31 ships inbox with Windows 10 (build 19041+).
+KmdfLibraryVersion=1.31
+
+[Strings]
+Provider="Dell0508Filter open-source project"
+Mfg="Open-source contributors"
+DeviceDesc="Dell Touchpad (DLL0508 open-source filter)"
+SvcDesc="Dell Touchpad DLL0508 Filter Driver (open source)"
+DiskId1="Dll0508Filter Install Disk"

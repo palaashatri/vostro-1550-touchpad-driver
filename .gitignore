@@ -1,0 +1,14 @@
+# Portable toolchains and downloads (Node, Ghidra, JDK, Zig)
+tools/
+
+# Proprietary vendor binary copy used only as REA analysis target.
+# Never redistribute; evidence JSON/strings derived from it are kept.
+evidence/target/
+
+# Build outputs
+*.exe
+*.sys
+*.cat
+*.obj
+*.pdb
+x64/
