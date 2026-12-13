@@ -1,0 +1,128 @@
+# Phase 2 design — probe, mode-init, transform (evidence-based)
+
+Status: **design + extracted sequences complete; implementation pending.**
+v0.1 (observe-only) is validated on hardware; this document is the
+blueprint for making gestures/scrolling work. Every byte sequence below
+was extracted from REA/Ghidra decompilation of `Apfiltr.sys` plus direct
+`.data` reads from the binary (VA mapping: Ghidra addr = file VA +
+0x10000, verified against the UTF-16 `PinnacleAG_PacketSize` string).
+
+## Vendor command machinery (how Apfiltr talks to the device)
+
+- **Send helper** `FUN_00047970` (`Apf_SendCmdBytes`, isrsub.c): PASSIVE
+  only (asserts `KeGetCurrentIrql() == PASSIVE_LEVEL`). Copies 1 command
+  byte to a pool buffer, sets pending flag devExt+0x90, calls
+  `FUN_0004fab4`, then issues a WDF internal IOCTL
+  (`0xf3fc7` ≈ `IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER`,
+  `CTL_CODE(FILE_DEVICE_MOUSE, 0xFF1, METHOD_NEITHER, FILE_ANY_ACCESS)`
+  = 0xF3FC4) to the lower target (devExt+0x28) with optional timeout
+  (`param * -10000` 100ns units). Refuses while `Support_XPaint` busy.
+  → Our equivalent: `WdfIoTargetSendInternalIoctlOthersSynchronously`
+  (KMDF 1.31, verified in headers).
+- **ISR send** `FUN_0004f584` (`Apf_IsrWritePort`): drops byte if IBF
+  watch active and port busy; writes via saved `IsrWritePort` callback
+  (devExt+0x48 function table), with AMPX framing split
+  (`FUN_00047b3c`, 0xd3/0xf0 style) when enabled.
+- **Command queue** (stride 5 at devExt+0x7464): entry =
+  `[cmd, replylen, reply...]`; count +0x7450, index +0x7454, received
+  +0x7458, active +0x745c. ISR consumer `FUN_0004f018` copies replies
+  into entry+2.. until `received == replylen`, then advances; queue
+  exhaustion → substate 0x3bb + completion.
+- **Resend pair** (not a table): devExt+0xd0 = registry `ResendCmdSet`
+  flag (default 0); +0xd4/+0xd8 = saved (substate, byte) snapshot taken
+  by starters when enabled, restored on RESEND/FAILURE/INVALID.
+- **Reset machine** `FUN_00047c4c`: reply codes −6 (ACK) advance via
+  `FUN_0004f584`; −4/−2 (RESEND) retry (counter +0xc4 vs `MouseResendMax`
+  +200, default 4) restoring the resend pair; other replies → INVALID
+  RESPONSE (substate 0xaf0 + compensation retries) or full restart
+  (byte 0xff, substate 2). Special deferral substates
+  {0x848, 0xa29, 0xa5b} wait via timer (+0x7810) before sending.
+
+### Probe table `DAT_00082af0` (stride 8: `[count, cmd0..cmd6]`)
+
+Built into the queue by `FUN_0001b868` (replylen map: 0xE9→3, 0xF2→1,
+else 0). Extracted entries (others follow the F3 sample-rate pattern):
+
+| Idx | Commands | Meaning |
+|---|---|---|
+| 0 | `E7 E7 E7 E9` (E9 replies 3) | E7 model-signature probe |
+| 1 | `E7 E7 E7 EC` | E7 + EC entry attempt |
+| 2 | `E6 E6 E6 EC` | E6 + EC entry attempt |
+| 3 | `EC EC EC E9` (3) | EC command-mode report (signature writer `FUN_0001bf00`) |
+| 4 | `EA` | Exit command mode (stream on) |
+| 5 | `EA EA E9` (3) | E9 report after EA |
+| 6 | `F0 F0 E9` | Poll-mode report |
+| 7 | `E6 E6 E9` (3) | E6 identify probe (signature writer `FUN_00011a04`) |
+| 8 | `F5 EA EA F2` (F2 replies 1) | Disable + status read |
+| 0x13–0x15, 0x26, 0x33–0x36, 0x3b–0x3c, 0x50–0x51, 0x61–0x63 | `EA/F0 ×2, F3 rate, F3 rate` | Sample-rate sets (F3 vals: 0A=10, 14=20, 28=40, 3C=60, 50=80, 64=100, C8=200) |
+
+Verbatim queue-builder sequences found in callers:
+`FUN_00060210` param2=1 → `EA EC EC EC E9`(3) (EC entry + read),
+param2=0 → `EA`; `FUN_0001b650` → `EA` (via above), `F3 50, E6, E8 03`,
+then `F5`/`F4` per `TPOnOffStatus`; `FUN_00033d8c` preamble
+`(F5,0),(E6,0)`; reset starters choose first byte `F5` (most),
+`E6` (DAT_811df, `FUN_000344b0` path), or `FF`/`E2`/`E7` by registry
+flags (`SendCmdBeforeReset`, `SendF5CmdInstFFCmd`, `SendE2B9CmdBeforeReset`).
+
+Signature bytes devExt+0x101..0x103 are written **only** by probe
+index 7 (`FUN_00011a04`, E6 replies → also +0x15c/+0x160 triples) and
+index 3 (`FUN_0001bf00`, EC replies). Decode everywhere:
+`0x88,0x07→id=b2`, `0x88,0x08→id=b2+0x800`, `(b1&0xb0)==0xb0→id=word`;
+signature also selects registry profiles `APF\T3B/T3S/AG/AGP`
+(`FUN_00020a18`).
+
+## Phase 2a — probe-only build (next implementation step)
+
+Goal: learn this unit's E6/E7/EC signature on hardware, changing nothing
+else. The touchpad must keep working after the probe.
+
+1. ISR hook gains a probe-collect state (in addition to observe ring):
+   when `ProbeExpecting` and byte ≠ 0xFA (ACK), append to reply buffer;
+   at expected count, signal the probe event. Device is `F5`-disabled
+   during probing, so no motion packets pollute replies.
+2. Work item queued on `IOCTL_INTERNAL_I8042_HOOK_MOUSE` (device stack
+   ready). Probe thread (PASSIVE):
+   `F5` (disable) → entries [7:E6×2+E9, 0:E7×3+E9, 3:EC×3+E9] with
+   per-entry reply waits (timeout ~500ms, abort on failure) →
+   `EA` (exit/stream) → `F4` (enable, always, even on failure).
+   Sends via `WdfIoTargetSendInternalIoctlOthersSynchronously` with
+   `IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER` (note: docs require
+   InputBufferLength > 1 while vendor uses 1-byte buffers — validate
+   on hardware; if 1-byte sends fail with STATUS_INVALID_PARAMETER,
+   pad/frame per i8042prt expectations discovered then).
+3. Classify with existing `alps_classify()` + E6 check; `DbgPrint`
+   signature bytes + class; store `ctx->Proto`. Transform stays off.
+4. Success criterion: signature bytes in debug log + touchpad still
+   works normally after probe. Failure recovery: reboot (i8042prt
+   re-inits the device) or rollback package.
+
+## Phase 2b — mode-init + transform
+
+1. Enter absolute mode per probed family (kernel-documented knock for
+   v1/v2: `F5×4,F4` (+`F0` while configuring); v3+: EC command-mode
+   registers via nibble encoding — vendor queue/register sequences
+   above are the reference, including sample-rate entries).
+2. ISR hook consumes packets only when `ctx->Proto` known: GP 6-byte
+   decode (`FUN_0001d390` formulas in `docs/PROTOCOL.md`, incl. the
+   `PacketSize&3` variant switch), MT decode (`FUN_0006b1f8`:
+   F1/F2/Rest, Y inverted `0x7ff-`), bitmap accumulation
+   (`FUN_0001dac0` sliding window / `FUN_0006891c` 16×12 maps).
+3. Report via saved `QueueMousePacket(CallContext)`:
+   relative deltas (Y inverted vs ALPS) or `MOUSE_MOVE_ABSOLUTE`
+   scaled `value*0xFFFF/max`; buttons from transition tracking.
+4. Scrolling: two-finger (F1+F2 from MT/GP bitmaps) and edge zones
+   (active-area thresholds) synthesize `MOUSE_WHEEL`/`MOUSE_HWHEEL`
+   in the service callback — the features missing in v0.1.
+5. Any decode failure / unknown mode → pass-through fallback, always.
+
+## Risks (explicit)
+
+- Wrong write-buffer framing → probe commands ignored or device upset
+  until reboot; mitigated by F4-restore-on-all-paths + rollback package.
+- ACK/resend bytes interleaved with replies → probe-collect must skip
+  0xFA and bound counts (vendor queue does the same via replylen).
+- i8042prt init race at connect time → probe triggered from the hook
+  IOCTL (stack ready), never from EvtDeviceAdd.
+- Ghidra-9996: switch-heavy reset dispatch may mis-decompile; every
+  sequence above was cross-checked as immediates in multiple callers,
+  but hardware log (Phase 2a) is the ground truth before Phase 2b.
