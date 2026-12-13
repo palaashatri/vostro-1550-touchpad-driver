@@ -7,6 +7,14 @@ was extracted from REA/Ghidra decompilation of `Apfiltr.sys` plus direct
 `.data` reads from the binary (VA mapping: Ghidra addr = file VA +
 0x10000, verified against the UTF-16 `PinnacleAG_PacketSize` string).
 
+> ⚠️ **Safety hold (2026-12-14):** the first probe build produced no
+> registry values (failure mode undiagnosed), and the second probe
+> build coincided with a blue screen on boot (cause unconfirmed — no
+> dump survived the owner's checkpoint restore). **Do not install probe
+> builds until `Dll0508Filter_EvtProbeWorkItem` /
+> `Dll0508Filter_SendByteSync` have been reviewed and a fresh restore
+> point exists.** See `docs/BUILD.md` incident addendum.
+
 ## Vendor command machinery (how Apfiltr talks to the device)
 
 - **Send helper** `FUN_00047970` (`Apf_SendCmdBytes`, isrsub.c): PASSIVE

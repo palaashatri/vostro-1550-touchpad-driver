@@ -130,6 +130,23 @@ offline registry hive
   `ApfiltrService`, vendor `oem3.inf` confirmed in store, test-signing
   turned off. Running stack flips back after the rollback reboot.
 
+### Incident addendum (2026-12-14): probe build BSOD + restore
+
+The Phase 2a probe build (v1: silent no-values; v2: added registry
+stage diagnostics + instance-ID capture) was installed and the machine
+blue-screened on the following boot. No minidump survived the owner's
+recovery restore, so the bugcheck cause is **unconfirmed**. The owner
+restored a checkpoint, which also removed VS Build Tools and some
+post-checkpoint files (all recoverable from git/GitHub; see
+`docs/PHASE2.md`).
+
+**Safety hold: do not reinstall any probe build until the probe code
+is reviewed** (suspects: work-item synchronous write-buffer sends at
+boot-time connect, instance-ID property capture in EvtDeviceAdd,
+registry path handling). Required before any future driver test:
+fresh System Restore point, USB mouse attached, review pass over
+`Dll0508Filter_EvtProbeWorkItem`/`Dll0508Filter_SendByteSync`.
+
 ## Decoder tests (no WDK needed)
 
 ```bat
