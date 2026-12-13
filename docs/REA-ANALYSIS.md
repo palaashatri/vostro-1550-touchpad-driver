@@ -102,19 +102,36 @@ cross-checked before being trusted for packet-layout decisions.
 
 ### First Ghidra-backed analysis of the `.sys`
 
-<!-- SECTION-GHIDRA-RESULT: filled in when the analyze run completes. -->
-
-Run (bounded, evidence saved to `evidence\rea-analyze-ghidra.json`):
-
 ```powershell
 & $node $rea analyze <abs>\evidence\target\Apfiltr.sys --provider ghidra --json
+#   -> evidence\rea-analyze-ghidra.json (15,768 bytes, exit 0)
 ```
 
-Result: _pending at time of writing — this section is updated with the
-actual outcome (including whether REA's Windows Ghidra lane admits a
-`.sys` target, function inventory for the `pinna1p4`/`pinnacle` paths,
-and any packet-layout evidence) when the run completes. No conclusion
-in this repo depends on decompilation that has not been recorded here._
+Outcome (recorded in that Evidence file):
+
+- The `.sys` **was admitted** on REA 7.1.0's Windows Ghidra lane
+  (subject SHA-256 matches the copy above; `format=pe`,
+  `architecture=x86_64`), and Ghidra reported default auto-analysis
+  complete (REA serves operations only after that point).
+- Overview inventory: image base `0x10000`, **11 segments,
+  840 procedures, 913 defined strings**.
+- REA notes the PE references `Apfiltr.pdb` (GUID
+  `6c5a3801-890f-452c-97fe-48410bcc4835`) with load state unknown;
+  original names/types may be missing, and REA does not admit a
+  caller-selected PDB — expect recovered `sub_…`-style naming.
+- The Evidence limitations record the **ghidra-9996** defect for
+  parsed 12.2.0 (incorrect decompiler output possible for certain
+  `-O0` switch jump tables; fixed in unreleased 12.2.1). Packet-layout
+  conclusions below therefore require cross-checks, not blind trust in
+  switch-heavy decompilation.
+
+Targeted follow-ups (searches for `Pinnacle`, `PinnacleAG`,
+`8042PRTCTRL` string/procedure references, then address-based
+`function`/`decompile` dossiers on the hits) are recorded in
+`evidence\rea-search-*.json` when each run completes; findings are
+folded into `docs/PROTOCOL.md` only where the decompilation is
+conclusive. No conclusion in this repo depends on decompilation that
+has not been recorded here.
 
 ## Clean-room boundary (honest statement)
 
