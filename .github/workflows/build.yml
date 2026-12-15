@@ -37,12 +37,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
           Copy-Item 'driver\inf\Dll0508Filter.inf' $pkg -Force
           Copy-Item 'tools\build-check\pkg-probe-build\pkg\Dll0508Filter.sys' $pkg -Force
-          $inf2cat = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
-            ForEach-Object { Join-Path $_.FullName 'x64\inf2cat.exe' } |
-            Where-Object { Test-Path $_ } |
-            Select-Object -First 1
-          if (-not $inf2cat) { throw 'Inf2Cat not found' }
+          $inf2cat = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter inf2cat.exe -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $inf2cat) {
+            Write-Host "Inf2Cat search root: ${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+            Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Depth 2 -ErrorAction SilentlyContinue |
+              Select-Object -First 60 -ExpandProperty FullName | Write-Host
+            throw 'Inf2Cat not found'
+          }
+          Write-Host "Inf2Cat: $inf2cat"
           & $inf2cat "/driver:$pkg" /os:10_X64
           if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed: $LASTEXITCODE" }
           Get-ChildItem $pkg | Format-Table Name, Length
