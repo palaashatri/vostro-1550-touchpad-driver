@@ -1,8 +1,8 @@
 <#
     Probe install (elevated, AFTER testsigning-on reboot):
-    installs the Phase 2a probe package (pkg-probe). The probe runs
-    once at device connect (first boot after install) and writes
-    Dll0508Probe* values to the device registry key.
+    installs the Phase 2a probe package (pkg-probe). The probe is DISARMED
+    at install time: nothing runs at boot. After the install reboot, run
+    tools\probe-run.ps1 to arm one single probe run.
     Log: tools\probe-install.log
 #>
 $root = 'C:\Users\dellwithit\Documents\Default Project\dell-touchpad-driver'
@@ -19,6 +19,6 @@ Write-Host "pnputil exit: $LASTEXITCODE (3010 = reboot needed, expected)"
 Get-PnpDeviceProperty -InstanceId $id -KeyName `
     DEVPKEY_Device_UpperFilters |
     Select-Object KeyName, Data | Format-List
-Write-Host 'REBOOT now: on boot the probe runs once and records results in the device registry key.'
+Write-Host 'REBOOT now if pnputil asked for it, then run tools\probe-run.ps1 to arm one probe run.'
 Write-Host "Probe install finished $(Get-Date -Format o)"
 Stop-Transcript

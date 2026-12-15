@@ -12,10 +12,12 @@
  *
  * Default build is OBSERVE-ONLY: every byte and packet is passed through
  * untouched; raw PS/2 bytes are copied to a ring buffer for offline
- * protocol work. Packet transformation is behind DLL0508_ENABLE_TRANSFORM
- * and stays inert until runtime probing sets a protocol (see
- * docs/ARCHITECTURE.md). Nothing in this driver sends commands to the
- * touchpad yet, so the device remains in its stock PS/2 mode.
+ * protocol work. A probe build (DLL0508_ENABLE_PROBE) sends identification
+ * commands only when the one-shot `ProbeOnConnect` arm value is present
+ * and is cleared BEFORE any command is sent (see docs/PHASE2.md and
+ * tools/probe-run.ps1). Packet transformation is behind
+ * DLL0508_ENABLE_TRANSFORM and stays inert until Phase 2b mode-init
+ * exists; the probe alone never enables it.
  */
 #ifndef DLL0508_FILTER_H
 #define DLL0508_FILTER_H
@@ -39,11 +41,13 @@
 #define DLL0508_EMIT_ABSOLUTE 0
 #endif
 
-/* Phase 2a probe: at connect time, run E6/E7/EC identification against
- * the device (F5 disable -> probes -> EA -> F4 enable), capture reply
- * bytes in the ISR hook, classify, and write results to the device
- * registry key (Dll0508Probe* values) + DbgPrint. Default OFF; the
- * shipped build is observe-only. See docs/PHASE2.md. */
+/* Phase 2a probe: when the one-shot `ProbeOnConnect` DWORD is present
+ * under the driver's service Parameters key, run E6/E7/EC identification
+ * (F5 disable -> probes -> EA -> F4 enable), capture reply bytes in the
+ * ISR hook, classify, and write results to the same Parameters key
+ * (Dll0508Probe* values) + DbgPrint. The arm is cleared and flushed
+ * before any command is sent, so a probe bugcheck cannot boot-loop.
+ * Default OFF; the shipped build is observe-only. See docs/PHASE2.md. */
 #ifndef DLL0508_ENABLE_PROBE
 #define DLL0508_ENABLE_PROBE 0
 #endif
@@ -74,7 +78,8 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     UCHAR Ring[DLL0508_RING_SIZE];
 
     /* Protocol selected by probing (Phase 2a) or future code.
-     * ALPS_PROTO_UNKNOWN until then; transform stays inert while unknown. */
+     * ALPS_PROTO_UNKNOWN until then; transform also requires the runtime
+     * TransformActive flag, so an unknown protocol can never be consumed. */
     alps_proto_t Proto;
 
 #if DLL0508_ENABLE_PROBE
@@ -94,9 +99,13 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     BOOLEAN ProbeE6Ok;
     BOOLEAN ProbeE7Ok;
     BOOLEAN ProbeECOk;
+    /* TRUE only when the one-shot ProbeOnConnect registry arm was
+     * present, cleared, and flushed during this EvtDeviceAdd. The work
+     * item is created and enqueued only when this is TRUE, so a probe
+     * bugcheck can never repeat on the next boot. */
+    BOOLEAN ProbeArmed;
     WDFDEVICE DeviceHandle;
     WDFWORKITEM ProbeWorkItem;
-    WCHAR ProbeInstanceId[256];
 #endif
 
 #if DLL0508_ENABLE_TRANSFORM
@@ -108,6 +117,10 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     LONG PrevY;
     UCHAR PrevButtons; /* bit0=left bit1=right bit2=middle */
     BOOLEAN PositionValid;
+    /* Set only after Phase 2b mode-init has put the device into an
+     * ALPS mode whose packets alps_decode() can parse. The probe alone
+     * must never set this: it leaves the device in stock PS/2 mode. */
+    BOOLEAN TransformActive;
 #endif
 } DLL0508_FILTER_CONTEXT, *PDLL0508_FILTER_CONTEXT;
 

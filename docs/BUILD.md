@@ -130,22 +130,32 @@ offline registry hive
   `ApfiltrService`, vendor `oem3.inf` confirmed in store, test-signing
   turned off. Running stack flips back after the rollback reboot.
 
-### Incident addendum (2026-12-14): probe build BSOD + restore
+### Incident addendum (2026-12-14): probe v2 WDF_Violation boot loop
 
-The Phase 2a probe build (v1: silent no-values; v2: added registry
-stage diagnostics + instance-ID capture) was installed and the machine
-blue-screened on the following boot. No minidump survived the owner's
-recovery restore, so the bugcheck cause is **unconfirmed**. The owner
-restored a checkpoint, which also removed VS Build Tools and some
-post-checkpoint files (all recoverable from git/GitHub; see
-`docs/PHASE2.md`).
+The Phase 2a probe v2 build was installed and the machine blue-screened
+on the next boot (owner-reported "WDF Violation"; no minidump survived
+the checkpoint restore). The root cause is now identified: commit
+`f8bae14` added `WdfFdoInitWdmGetPhysicalDevice(DeviceInit)` **after**
+`WdfDeviceCreate` in `Dll0508Filter_EvtDeviceAdd`. `WdfDeviceCreate`
+sets `DeviceInit` to `NULL`; FDO init APIs must be called before it
+(KMDF DeviceInitAPI rule), so this is a deterministic `0x10D`
+`WDF_Violation`. The probe also ran at every device start, with no
+one-shot arm, which is why the fault looped on boot. Full timeline,
+code, evidence, and the list of commits that kept the call are in
+[`docs/DISCOVERY-WDF-VIOLATION.md`](DISCOVERY-WDF-VIOLATION.md).
 
-**Safety hold: do not reinstall any probe build until the probe code
-is reviewed** (suspects: work-item synchronous write-buffer sends at
-boot-time connect, instance-ID property capture in EvtDeviceAdd,
-registry path handling). Required before any future driver test:
-fresh System Restore point, USB mouse attached, review pass over
-`Dll0508Filter_EvtProbeWorkItem`/`Dll0508Filter_SendByteSync`.
+Fixed by removing all post-create `DeviceInit` access (including the
+instance-ID capture) and writing diagnostics to the driver's service
+`Parameters` key instead. The probe now requires a one-shot
+`ProbeOnConnect` DWORD that `EvtDeviceAdd` clears and flushes **before**
+any command is sent, so a probe bugcheck cannot repeat on the next boot.
+
+**Safety hold: no probe build has been re-installed on the live machine.**
+CI (`.github/workflows/build.yml`) compiles observe-only, probe, and
+transform configurations and runs the decoder tests. Before any future
+driver test: fresh System Restore point, USB mouse attached, test
+signing enabled deliberately, and document the run. Rollback remains
+`installer/uninstall-driver.ps1` (vendor WHQL package restore).
 
 ## Decoder tests (no WDK needed)
 

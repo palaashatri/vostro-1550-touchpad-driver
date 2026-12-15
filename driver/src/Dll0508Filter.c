@@ -11,21 +11,14 @@
  * lets i8042prt process the byte normally. No device commands are sent
  * and no packets are altered, so installing this filter does not change
  * pointer behavior vs. the stock PS/2 path.
+ *
+ * Probe builds (DLL0508_ENABLE_PROBE) additionally send the Phase 2a
+ * identification sequence, but ONLY when the one-shot ProbeOnConnect
+ * registry arm was present: the arm is cleared and flushed in
+ * EvtDeviceAdd before any command is sent, so a probe bugcheck cannot
+ * boot-loop the machine. The probe never enables packet transform.
  */
 #include "Dll0508Filter.h"
-#include <devpropdef.h>
-
-/*
- * DEVPKEY_Device_InstanceId defined locally (GUID bytes from devpkey.h
- * line 86) instead of via INITGUID: an INITGUID-emitted definition can
- * land in the INIT section, which is discarded after DriverEntry,
- * while EvtDeviceAdd (PAGE) references it later. A file-local static
- * const in .rdata/PAGE-adjacent data avoids that class of bug.
- */
-static const DEVPROPKEY Dll0508DevpropInstanceId = {
-    { 0x78c34fc8, 0x104a, 0x4aca, { 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 } },
-    256 /* DEVPROP_TYPE_STRING pid */
-};
 
 #if DLL0508_ENABLE_PROBE
 static VOID Dll0508Filter_ProbeDpcRoutine(
@@ -33,6 +26,13 @@ static VOID Dll0508Filter_ProbeDpcRoutine(
     _In_opt_ PVOID DeferredContext,
     _In_opt_ PVOID SystemArgument1,
     _In_opt_ PVOID SystemArgument2);
+
+static BOOLEAN Dll0508Filter_ReadAndClearProbeArm(_In_ WDFDRIVER Driver);
+
+static VOID Dll0508Filter_CopyWide(
+    _Out_ PWCHAR Destination,
+    _In_ ULONG DestinationChars,
+    _In_ PCWSTR Source);
 #endif
 
 #ifdef ALLOC_PRAGMA
@@ -63,6 +63,61 @@ DriverEntry(
     return status;
 }
 
+#if DLL0508_ENABLE_PROBE
+#define DLL0508_PROBE_ARM_VALUE_NAME L"ProbeOnConnect"
+
+/*
+ * Reads the one-shot probe arm flag from the driver's service Parameters
+ * key. When the value is DWORD 1 it is cleared and flushed to disk BEFORE
+ * returning TRUE, so a bugcheck during probing cannot repeat on the next
+ * boot. Any failure returns FALSE (fail closed): a probe that cannot be
+ * made one-shot is not worth a boot-loop risk.
+ *
+ * Arm it from user mode with tools/probe-run.ps1 (elevated), which then
+ * restarts the device to run EvtDeviceAdd again.
+ *
+ * Called from EvtDeviceAdd at PASSIVE_LEVEL, before WdfDeviceCreate, so
+ * it cannot touch DeviceInit or any post-create state.
+ */
+static BOOLEAN
+Dll0508Filter_ReadAndClearProbeArm(
+    _In_ WDFDRIVER Driver
+    )
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING valueName;
+    ULONG value = 0;
+    NTSTATUS status;
+
+    status = WdfDriverOpenParametersRegistryKey(
+        Driver,
+        KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WRITE,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &key);
+    if (!NT_SUCCESS(status)) {
+        return FALSE;
+    }
+
+    RtlInitUnicodeString(&valueName, DLL0508_PROBE_ARM_VALUE_NAME);
+    status = WdfRegistryQueryULong(key, &valueName, &value);
+    if (NT_SUCCESS(status) && value == 1) {
+        status = WdfRegistryAssignULong(key, &valueName, 0);
+        if (NT_SUCCESS(status)) {
+            /* Persist the cleared flag before any command is sent. */
+            status = ZwFlushKey(WdfRegistryWdmGetHandle(key));
+        }
+        if (NT_SUCCESS(status)) {
+            WdfRegistryClose(key);
+            return TRUE;
+        }
+        DLL0508_DBG(("Dll0508Filter: probe arm clear/flush failed 0x%x\n",
+                     status));
+    }
+    WdfRegistryClose(key);
+    return FALSE;
+}
+#endif /* DLL0508_ENABLE_PROBE */
+
 NTSTATUS
 Dll0508Filter_EvtDeviceAdd(
     _In_ WDFDRIVER Driver,
@@ -73,10 +128,24 @@ Dll0508Filter_EvtDeviceAdd(
     WDF_IO_QUEUE_CONFIG queueConfig;
     NTSTATUS status;
     WDFDEVICE device;
+#if DLL0508_ENABLE_PROBE
+    BOOLEAN probeArmed;
+#endif
 
     UNREFERENCED_PARAMETER(Driver);
     PAGED_CODE();
 
+#if DLL0508_ENABLE_PROBE
+    /* One-shot arm: read + clear + flush BEFORE any device object exists,
+     * so a bugcheck inside the probe work item cannot repeat on the next
+     * boot. Any failure here disarms the probe (fail closed). */
+    probeArmed = Dll0508Filter_ReadAndClearProbeArm(Driver);
+#endif
+
+    /* Every DeviceInit API is called before WdfDeviceCreate. The
+     * framework consumes (NULLs) DeviceInit on success; touching it
+     * afterwards violates the KMDF DeviceInitAPI rule and bugchecks
+     * 0x10D (WDF_Violation). See docs/DISCOVERY-WDF-VIOLATION.md. */
     WdfFdoInitSetFilter(DeviceInit);
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_MOUSE);
 
@@ -109,36 +178,14 @@ Dll0508Filter_EvtDeviceAdd(
 #if DLL0508_ENABLE_PROBE
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(device);
-        ULONG required = 0;
+
         ctx->DeviceHandle = device;
+        ctx->ProbeArmed = probeArmed;
         KeInitializeEvent(&ctx->ProbeEvent, SynchronizationEvent, FALSE);
-        /* Capture instance ID now (physical device only available via
-         * DeviceInit here) for later registry diagnostics. */
-        ctx->ProbeInstanceId[ARRAYSIZE(ctx->ProbeInstanceId) - 1] = L'\0';
-        {
-            PDEVICE_OBJECT physicalDevice =
-                WdfFdoInitWdmGetPhysicalDevice(DeviceInit);
-            DEVPROPTYPE propertyType = DEVPROP_TYPE_EMPTY;
-            if (physicalDevice != NULL) {
-                NTSTATUS propStatus = IoGetDevicePropertyData(
-                    physicalDevice,
-                    &Dll0508DevpropInstanceId,
-                    LOCALE_NEUTRAL,
-                    0, /* DEVPROPNT_GENERAL (not defined in 26100 headers) */
-                    sizeof(ctx->ProbeInstanceId),
-                    ctx->ProbeInstanceId,
-                    &required,
-                    &propertyType);
-                if (!NT_SUCCESS(propStatus)) {
-                    ctx->ProbeInstanceId[0] = L'\0';
-                }
-                ctx->ProbeInstanceId[ARRAYSIZE(ctx->ProbeInstanceId) - 1] = L'\0';
-            }
-        }
         KeInitializeDpc(&ctx->ProbeDpc,
                         Dll0508Filter_ProbeDpcRoutine,
                         ctx);
-        {
+        if (probeArmed) {
             WDF_WORKITEM_CONFIG workConfig;
             WDF_OBJECT_ATTRIBUTES workAttributes;
 
@@ -161,6 +208,7 @@ Dll0508Filter_EvtDeviceAdd(
                              status));
                 status = STATUS_SUCCESS;
                 ctx->ProbeWorkItem = NULL;
+                ctx->ProbeArmed = FALSE;
             }
         }
     }
@@ -263,9 +311,13 @@ Dll0508Filter_EvtIoInternalDeviceControl(
         hookMouse->IsrRoutine = Dll0508Filter_IsrHook;
 #if DLL0508_ENABLE_PROBE
         /* Stack is connected (i8042prt sends this after CONNECT):
-         * run the one-time identification probe from a work item. */
-        if (ctx->ProbeWorkItem != NULL &&
+         * run the one-time identification probe from a work item. Only
+         * when the one-shot registry arm was present and cleared in
+         * EvtDeviceAdd; otherwise this build behaves like observe-only. */
+        if (ctx->ProbeArmed &&
+            ctx->ProbeWorkItem != NULL &&
             InterlockedCompareExchange(&ctx->ProbeStarted, 1, 0) == 0) {
+            ctx->ProbeArmed = FALSE;
             WdfWorkItemEnqueue(ctx->ProbeWorkItem);
         }
 #endif
@@ -312,20 +364,26 @@ Dll0508Filter_IsrHook(
 
 #if DLL0508_ENABLE_PROBE
     /* Probe reply collection (Phase 2a): while the probe thread expects
-     * replies, capture data bytes (skipping a leading ACK 0xFA, which
-     * can only be a command acknowledge - reply first bytes are
-     * 0x00-0x07/0x62/0x73/0x88 by format) and swallow them so i8042prt
-     * does not assemble them into mouse packets. */
+     * replies, capture data bytes and swallow them so i8042prt does not
+     * assemble them into mouse packets. 0xFA (command ACK) and 0xFE
+     * (RESEND) are command-protocol bytes, never valid E6/E7/EC report
+     * bytes, so they are swallowed without counting toward the reply. */
     if (ctx->ProbeState == 1 && DataByte != NULL) {
         UCHAR probeByte = *DataByte;
-        if (!(probeByte == 0xFA && ctx->ProbeReceived == 0)) {
+        if (probeByte == 0xFA || probeByte == 0xFE) {
+            *ContinueProcessing = FALSE;
+            return TRUE;
+        }
+        {
             LONG probeIndex = InterlockedIncrement(&ctx->ProbeReceived) - 1;
             if (probeIndex < 3) {
                 ctx->ProbeReply[probeIndex] = probeByte;
             }
-            if (probeIndex + 1 >= ctx->ProbeExpected) {
+            if (probeIndex + 1 == ctx->ProbeExpected) {
                 /* KeSetEvent is DISPATCH_LEVEL-max; the ISR hook runs at
-                 * DIRQL. Queue the DPC (legal at DIRQL) to signal. */
+                 * DIRQL. Queue the DPC (legal at DIRQL) to signal. Exact
+                 * match only: extra bytes must not queue a stale signal
+                 * for the next probe entry. */
                 (void)KeInsertQueueDpc(&ctx->ProbeDpc, NULL, NULL);
             }
             *ContinueProcessing = FALSE;
@@ -350,10 +408,12 @@ Dll0508Filter_IsrHook(
 
 #if DLL0508_ENABLE_TRANSFORM
     /*
-     * Transform path (inert by default): consume complete ALPS packets
-     * only when probing has selected a protocol (ctx->Proto). Until the
-     * probing/mode-init phase lands, Proto stays UNKNOWN and control
-     * always falls through to normal i8042prt processing below.
+     * Transform path (gated OFF until Phase 2b mode-init exists).
+     *
+     * TransformActive is never set by the probe: the probe only leaves
+     * the device in stock PS/2 mode, so its 3-byte packets must keep
+     * flowing to i8042prt untouched. Only future code that has actually
+     * put the device into an ALPS mode with a decoder may set this flag.
      *
      * Reporting contract: fill *CurrentInput, call QueueMousePacket
      * with the saved CallContext, then set *ContinueProcessing=FALSE
@@ -362,8 +422,9 @@ Dll0508Filter_IsrHook(
      * responses also arrive as data bytes, and consuming them here
      * would corrupt the probe.
      */
-    if (ctx->Proto != ALPS_PROTO_UNKNOWN &&
-        ctx->Proto <= ALPS_PROTO_V8 && DataByte != NULL &&
+    if (ctx->TransformActive &&
+        alps_proto_has_decoder(ctx->Proto) &&
+        DataByte != NULL &&
         CurrentInput != NULL && ctx->QueueMousePacket != NULL) {
         alps_packet_t pkt;
         USHORT flags = 0;
@@ -641,46 +702,23 @@ Dll0508Filter_ProbeWriteValue(
     )
 {
     /*
-     * Writes via an explicit ZwOpenKey on the full Device Parameters
-     * path (built from the device instance ID). The earlier
-     * WdfDeviceOpenRegistryKey(WDF_REGKEY_DEVICE_SUBKEY) version
-     * produced no visible values on hardware (key-type ambiguity), so
-     * diagnostics now bypass it. Best-effort: failures only affect
-     * diagnostics, never probe control flow.
+     * Diagnostics live in the driver's own service Parameters key
+     * (HKLM\SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters).
+     * This deliberately avoids the device instance-ID/PDO path the
+     * pre-fix probe used: no DeviceInit access after create, no
+     * IoGetDevicePropertyData, no hand-built Enum path. Best-effort:
+     * failures only affect diagnostics, never probe control flow.
      */
-    OBJECT_ATTRIBUTES attributes;
-    UNICODE_STRING keyPath;
+    WDFKEY key = NULL;
     UNICODE_STRING name;
-    HANDLE keyHandle = NULL;
     NTSTATUS status;
     ULONG lengthChars = 0;
-    WCHAR fullPath[512];
-    ULONG pos = 0;
-    ULONG i;
-    static const WCHAR prefix[] =
-        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Enum\\";
-    static const WCHAR suffix[] = L"\\Device Parameters";
 
-    if (Ctx->ProbeInstanceId[0] == L'\0') {
-        return STATUS_UNSUCCESSFUL;
-    }
-    for (i = 0; prefix[i] != L'\0' && pos + 1 < ARRAYSIZE(fullPath); i++) {
-        fullPath[pos++] = prefix[i];
-    }
-    for (i = 0; Ctx->ProbeInstanceId[i] != L'\0' && pos + 1 < ARRAYSIZE(fullPath); i++) {
-        fullPath[pos++] = Ctx->ProbeInstanceId[i];
-    }
-    for (i = 0; suffix[i] != L'\0' && pos + 1 < ARRAYSIZE(fullPath); i++) {
-        fullPath[pos++] = suffix[i];
-    }
-    fullPath[pos] = L'\0';
-    RtlInitUnicodeString(&keyPath, fullPath);
-    InitializeObjectAttributes(&attributes,
-                               &keyPath,
-                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                               NULL,
-                               NULL);
-    status = ZwOpenKey(&keyHandle, KEY_SET_VALUE, &attributes);
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfDeviceGetDriver(Ctx->DeviceHandle),
+        KEY_SET_VALUE,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &key);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -688,13 +726,13 @@ Dll0508Filter_ProbeWriteValue(
     while (ValueData[lengthChars] != L'\0') {
         lengthChars++;
     }
-    status = ZwSetValueKey(keyHandle,
+    status = ZwSetValueKey(WdfRegistryWdmGetHandle(key),
                            &name,
                            0,
                            REG_SZ,
                            (PVOID)ValueData,
                            (lengthChars + 1) * sizeof(WCHAR));
-    ZwClose(keyHandle);
+    WdfRegistryClose(key);
     return status;
 }
 
@@ -816,6 +854,9 @@ Dll0508Filter_EvtProbeWorkItem(
     Dll0508Filter_Hex3(ctx->ProbeEC, hexText, ARRAYSIZE(hexText));
     (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeEC", hexText);
     (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeClass", classText);
+    (void)Dll0508Filter_ProbeWriteValue(ctx,
+                                        L"Dll0508ProbeResult",
+                                        anyOk ? L"ok" : L"no-reply");
     (void)Dll0508Filter_ProbeWriteValue(ctx,
                                         L"Dll0508ProbeE6Valid",
                                         (ctx->ProbeE6Ok &&

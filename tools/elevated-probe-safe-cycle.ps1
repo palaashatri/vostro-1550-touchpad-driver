@@ -45,6 +45,6 @@ Write-Host "add exit: $LASTEXITCODE (3010 = reboot needed)"
 
 Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_UpperFilters |
     Select-Object KeyName, Data | Format-List
-Write-Host 'REBOOT now; on boot the hardened probe runs and writes Dll0508Probe* values.'
+Write-Host 'REBOOT now; after boot run tools\probe-run.ps1 to arm the probe exactly once.'
 Write-Host "Probe safe cycle finished $(Get-Date -Format o)"
 Stop-Transcript

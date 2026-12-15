@@ -28,8 +28,8 @@ namespace Dell0508FilterSettings
     internal static class SettingsStore
     {
         internal const string MachineKeyPath = @"SOFTWARE\Dell0508Filter\Settings";
-        internal const string DeviceKeyPath =
-            @"SYSTEM\CurrentControlSet\Enum\ACPI\DLL0508\4&2FABCE83&0\Device Parameters";
+        internal const string ProbeKeyPath =
+            @"SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters";
 
         internal static int GetInt(string name, int fallback)
         {
@@ -89,15 +89,22 @@ namespace Dell0508FilterSettings
         // Probe results written by the Phase 2a driver build, if present.
         internal static string GetProbeInfo()
         {
-            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(DeviceKeyPath))
+            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(ProbeKeyPath))
             {
-                if (k == null) return "(no probe data - run the probe build first)";
+                if (k == null) return "(no probe data - run tools\\probe-run.ps1 first)";
                 string e6 = k.GetValue("Dll0508ProbeE6") as string;
                 string e7 = k.GetValue("Dll0508ProbeE7") as string;
                 string ec = k.GetValue("Dll0508ProbeEC") as string;
                 string cls = k.GetValue("Dll0508ProbeClass") as string;
                 string valid = k.GetValue("Dll0508ProbeE6Valid") as string;
-                if (e6 == null && e7 == null && ec == null) return "(probe has not run yet)";
+                if (e6 == null && e7 == null && ec == null)
+                {
+                    string stage = k.GetValue("Dll0508ProbeStage") as string;
+                    string status = k.GetValue("Dll0508ProbeStatus") as string;
+                    return (stage == null)
+                        ? "(probe has not run yet)"
+                        : "(probe incomplete: stage=" + stage + " status=" + (status ?? "?") + ")";
+                }
                 return "E6=" + (e6 ?? "?") + " (valid=" + (valid ?? "?") + ")\r\n" +
                        "E7=" + (e7 ?? "?") + "\r\n" +
                        "EC=" + (ec ?? "?") + "\r\n" +

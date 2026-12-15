@@ -1,0 +1,44 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # Compile-only transform build (separate output directory; the
+      # shipped observe-only and probe binaries are built after it).
+      - name: Build transform driver (compile-only)
+        shell: cmd
+        run: driver\build.cmd transform
+
+      - name: Build observe-only driver
+        shell: cmd
+        run: driver\build.cmd
+
+      - name: Build one-shot probe driver
+        shell: cmd
+        run: driver\build.cmd probe
+
+      - name: Decoder unit tests (41 checks)
+        shell: cmd
+        run: tests\build.cmd
+
+      - name: Upload driver binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dll0508filter-binaries
+          path: |
+            tools/build-check/pkg/Dll0508Filter.sys
+            tools/build-check/pkg-probe-build/pkg/Dll0508Filter.sys
+          if-no-files-found: error

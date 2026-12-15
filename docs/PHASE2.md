@@ -7,13 +7,22 @@ was extracted from REA/Ghidra decompilation of `Apfiltr.sys` plus direct
 `.data` reads from the binary (VA mapping: Ghidra addr = file VA +
 0x10000, verified against the UTF-16 `PinnacleAG_PacketSize` string).
 
-> ⚠️ **Safety hold (2026-12-14):** the first probe build produced no
-> registry values (failure mode undiagnosed), and the second probe
-> build coincided with a blue screen on boot (cause unconfirmed — no
-> dump survived the owner's checkpoint restore). **Do not install probe
-> builds until `Dll0508Filter_EvtProbeWorkItem` /
-> `Dll0508Filter_SendByteSync` have been reviewed and a fresh restore
-> point exists.** See `docs/BUILD.md` incident addendum.
+> ✅ **Safety hold update (2026-12-16):** the blue screen is explained.
+> Commit `f8bae14` called `WdfFdoInitWdmGetPhysicalDevice(DeviceInit)`
+> **after** `WdfDeviceCreate`; the framework consumes `DeviceInit`, so
+> this is a KMDF DeviceInitAPI violation (`0x10D` WDF_Violation). The
+> probe also ran automatically at every boot, which turned it into a
+> boot loop. Root cause, evidence, and every contributing commit:
+> `docs/DISCOVERY-WDF-VIOLATION.md`.
+>
+> The fatal call and the whole instance-ID capture are removed. The
+> probe is now one-shot: a `ProbeOnConnect` DWORD under the driver's
+> service `Parameters` key is read, cleared, and flushed in
+> `EvtDeviceAdd` **before any command**, and the work item is created
+> only when that arm was consumed. The probe build is implemented and
+> CI-compiled but has **not** been re-tested on the live machine;
+> transform stays gated off. Use `tools/probe-run.ps1` if and when a
+> hardware run is scheduled.
 
 ## Vendor command machinery (how Apfiltr talks to the device)
 
@@ -85,24 +94,34 @@ Goal: learn this unit's E6/E7/EC signature on hardware, changing nothing
 else. The touchpad must keep working after the probe.
 
 1. ISR hook gains a probe-collect state (in addition to observe ring):
-   when `ProbeExpecting` and byte ≠ 0xFA (ACK), append to reply buffer;
-   at expected count, signal the probe event. Device is `F5`-disabled
-   during probing, so no motion packets pollute replies.
-2. Work item queued on `IOCTL_INTERNAL_I8042_HOOK_MOUSE` (device stack
-   ready). Probe thread (PASSIVE):
+   while `ProbeState == 1`, skip ACK `0xFA` and RESEND `0xFE`, append
+   other bytes to the reply buffer, and signal the probe event when the
+   exact expected count arrives. Device is `F5`-disabled during probing,
+   so no motion packets pollute replies.
+2. The probe runs only when the one-shot `ProbeOnConnect` registry arm
+   was present. `EvtDeviceAdd` reads DWORD `ProbeOnConnect` from
+   `HKLM\SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters`,
+   writes 0, and `ZwFlushKey`s it **before** creating the work item.
+   The work item is enqueued from `IOCTL_INTERNAL_I8042_HOOK_MOUSE`
+   (device stack ready) and only once per arming. Probe thread (PASSIVE):
    `F5` (disable) → entries [7:E6×2+E9, 0:E7×3+E9, 3:EC×3+E9] with
    per-entry reply waits (timeout ~500ms, abort on failure) →
    `EA` (exit/stream) → `F4` (enable, always, even on failure).
-   Sends via `WdfIoTargetSendInternalIoctlOthersSynchronously` with
-   `IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER` (note: docs require
-   InputBufferLength > 1 while vendor uses 1-byte buffers — validate
-   on hardware; if 1-byte sends fail with STATUS_INVALID_PARAMETER,
-   pad/frame per i8042prt expectations discovered then).
+   Sends via `WdfIoTargetSendInternalIoctlSynchronously` with
+   `IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER`. The documented
+   `InputBufferLength > 1` wording does not match this stack's working
+   vendor driver: `Apf_SendCmdBytes` (`evidence/decompiled-apfiltr/
+   functions/0x47970.c`) allocates 1 byte and sends the same IOCTL
+   (`0xf3fc7`), so the 1-byte request is retained as vendor-proven.
 3. Classify with existing `alps_classify()` + E6 check; `DbgPrint`
-   signature bytes + class; store `ctx->Proto`. Transform stays off.
-4. Success criterion: signature bytes in debug log + touchpad still
-   works normally after probe. Failure recovery: reboot (i8042prt
-   re-inits the device) or rollback package.
+   signature bytes + class; store `ctx->Proto` for diagnostics. The
+   probe never sets `TransformActive`, so transform stays off.
+4. Results go to the driver's own `Parameters` key as
+   `Dll0508ProbeE6/E7/EC/Class/E6Valid/Stage/Status/Result` (no PDO,
+   no `DeviceInit` access after `WdfDeviceCreate`). Success criterion:
+   signature bytes in the key + touchpad still works normally after the
+   probe. Failure recovery: reboot (the arm is already cleared, so the
+   probe will not repeat) or roll back the package.
 
 ## Phase 2b — mode-init + transform
 
@@ -110,11 +129,13 @@ else. The touchpad must keep working after the probe.
    v1/v2: `F5×4,F4` (+`F0` while configuring); v3+: EC command-mode
    registers via nibble encoding — vendor queue/register sequences
    above are the reference, including sample-rate entries).
-2. ISR hook consumes packets only when `ctx->Proto` known: GP 6-byte
-   decode (`FUN_0001d390` formulas in `docs/PROTOCOL.md`, incl. the
-   `PacketSize&3` variant switch), MT decode (`FUN_0006b1f8`:
-   F1/F2/Rest, Y inverted `0x7ff-`), bitmap accumulation
-   (`FUN_0001dac0` sliding window / `FUN_0006891c` 16×12 maps).
+2. ISR hook consumes packets only when `ctx->TransformActive` is set
+   (Phase 2b mode-init) and `alps_proto_has_decoder(ctx->Proto)` is
+   true: GP 6-byte decode (`FUN_0001d390` formulas in
+   `docs/PROTOCOL.md`, incl. the `PacketSize&3` variant switch), MT
+   decode (`FUN_0006b1f8`: F1/F2/Rest, Y inverted `0x7ff-`), bitmap
+   accumulation (`FUN_0001dac0` sliding window / `FUN_0006891c` 16×12
+   maps). Setting `TransformActive` without the mode-init is forbidden.
 3. Report via saved `QueueMousePacket(CallContext)`:
    relative deltas (Y inverted vs ALPS) or `MOUSE_MOVE_ABSOLUTE`
    scaled `value*0xFFFF/max`; buttons from transition tracking.
@@ -131,6 +152,9 @@ else. The touchpad must keep working after the probe.
   0xFA and bound counts (vendor queue does the same via replylen).
 - i8042prt init race at connect time → probe triggered from the hook
   IOCTL (stack ready), never from EvtDeviceAdd.
+- Repeating a boot-time probe after a bugcheck → eliminated by the
+  one-shot `ProbeOnConnect` arm, read/cleared/flushed before sends
+  (`docs/DISCOVERY-WDF-VIOLATION.md`).
 - Ghidra-9996: switch-heavy reset dispatch may mis-decompile; every
   sequence above was cross-checked as immediates in multiple callers,
   but hardware log (Phase 2a) is the ground truth before Phase 2b.

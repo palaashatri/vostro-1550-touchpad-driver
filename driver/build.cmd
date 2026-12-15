@@ -1,21 +1,68 @@
 @echo off
-setlocal
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" x64 10.0.26100.0
-if errorlevel 1 exit /b 10
-set KITS=C:\Program Files (x86)\Windows Kits\10
-set VER=10.0.26100.0
-set KMDF=1.31
-set ROOT=%~dp0..
-set OUT=%ROOT%\tools\build-check
-set EXTRA=
-if "%DLL0508_PROBE%"=="1" (
-  set EXTRA=/DDLL0508_ENABLE_PROBE=1
-  set OUT=%ROOT%\tools\build-check\pkg-probe-build
+setlocal enabledelayedexpansion
+
+rem Optional arguments / environment switches:
+rem   probe      -> /DDLL0508_ENABLE_PROBE=1   (one-shot identification probe)
+rem   transform  -> /DDLL0508_ENABLE_TRANSFORM=1 (compile-only until Phase 2b)
+if /i "%~1"=="probe" set "DLL0508_PROBE=1"
+if /i "%~1"=="transform" set "DLL0508_TRANSFORM=1"
+
+rem Locate any VS2022 edition (BuildTools, Enterprise, Professional, Community).
+set "VSPATH="
+if defined VSINSTALLDIR set "VSPATH=%VSINSTALLDIR%"
+if not defined VSPATH (
+    set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+    if exist "!VSWHERE!" (
+        for /f "usebackq tokens=*" %%i in (`"!VSWHERE!" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+    )
 )
-if not exist "%KITS%\Lib\wdf\kmdf\x64\%KMDF%\WdfDriverEntry.lib" echo MISSING WdfDriverEntry.lib & exit /b 11
-if not exist "%KITS%\Include\wdf\kmdf\%KMDF%\wdf.h" echo MISSING wdf.h & exit /b 12
+if not defined VSPATH if exist "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools" set "VSPATH=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools"
+if not defined VSPATH if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise" set "VSPATH=C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
+if not defined VSPATH if exist "C:\Program Files\Microsoft Visual Studio\2022\Professional" set "VSPATH=C:\Program Files\Microsoft Visual Studio\2022\Professional"
+if not defined VSPATH if exist "C:\Program Files\Microsoft Visual Studio\2022\Community" set "VSPATH=C:\Program Files\Microsoft Visual Studio\2022\Community"
+if not defined VSPATH (
+    echo VS2022_NOT_FOUND
+    exit /b 10
+)
+call "!VSPATH!\VC\Auxiliary\Build\vcvarsall.bat" x64 10.0.26100.0
+if errorlevel 1 exit /b 10
+
+rem WDK 26100 headers/libs (the SDK/VS may install a newer patch dir).
+set "KITS=C:\Program Files (x86)\Windows Kits\10"
+set "VER="
+for /f "delims=" %%d in ('dir /b /ad "%KITS%\Include\10.0.26100.*" 2^>nul') do set "VER=%%d"
+if not defined VER (
+    echo WDK_26100_NOT_FOUND
+    exit /b 11
+)
+set "KMDF=1.31"
+set "ROOT=%~dp0.."
+set "OUT=%ROOT%\tools\build-check"
+set "EXTRA="
+if "%DLL0508_PROBE%%DLL0508_TRANSFORM%"=="11" (
+    echo probe and transform are separate safety builds; pass one at a time
+    exit /b 13
+)
+if "%DLL0508_PROBE%"=="1" (
+    set "EXTRA=!EXTRA! /DDLL0508_ENABLE_PROBE=1"
+    set "OUT=%ROOT%\tools\build-check\pkg-probe-build"
+)
+if "%DLL0508_TRANSFORM%"=="1" (
+    set "EXTRA=!EXTRA! /DDLL0508_ENABLE_TRANSFORM=1"
+    set "OUT=%ROOT%\tools\build-check\pkg-transform-build"
+)
+
+if not exist "%KITS%\Lib\wdf\kmdf\x64\%KMDF%\WdfDriverEntry.lib" (
+    echo MISSING WdfDriverEntry.lib
+    exit /b 11
+)
+if not exist "%KITS%\Include\wdf\kmdf\%KMDF%\wdf.h" (
+    echo MISSING wdf.h
+    exit /b 12
+)
 if not exist "%OUT%\pkg" mkdir "%OUT%\pkg"
 
+echo WDK=%VER% KMDF=%KMDF% OUT=%OUT% EXTRA=%EXTRA%
 cl.exe /c /nologo /W4 /O2 /GR- /kernel /GS /Zp8 /GF /Gy /Oi ^
   /D_WIN64 /D_AMD64_ /DAMD64 /DWINNT=1 /D_WIN32_WINNT=0x0A00 ^
   /DNTDDI_VERSION=0x0A000008 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=31 %EXTRA% ^

@@ -24,8 +24,18 @@ port driver as the function driver.
 | ALPS packet decoders (Linux-documented v1/v2/v3) | ✅ Implemented + unit-tested (41 checks) |
 | Vendor packet layouts (GP 6-byte + MT/PinnacleAG) | ✅ Transcribed from decompilation — `docs/PROTOCOL.md` |
 | KMDF filter driver | ✅ v0.1 **observe-only**: hooks the i8042prt extension points, logs raw bytes, changes no input behavior. Built with MSVC + WDK 26100 (KMDF 1.31), test-signed |
-| Runtime probing (E6/E7/EC) + packet transform | 📐 Next phase — designed, classifier implemented, commands not yet sent |
+| Phase 2a one-shot probe (E6/E7/EC) | ✅ Implemented + CI-compiled. Armed only via `ProbeOnConnect`; `EvtDeviceAdd` clears/flushes it before any command; results go to the service `Parameters` key. **Not yet re-tested on hardware** |
+| Phase 2b transform (absolute mode + gestures) | 📐 Next phase — requires mode-init; the ISR transform is gated on `TransformActive`, which nothing sets yet |
+| CI compile gate | ✅ `.github/workflows/build.yml` builds observe/probe/transform on Windows 2022 + WDK 26100 and runs the 41 decoder tests |
 | On-hardware install validation | ✅ Validated 2026-12-13 on the Vostro 1550: test-signed install loads (`mouclass → Dll0508Filter → i8042prt`), basic movement/clicks pass through; gestures/scrolling absent in observe mode (by design — they need Phase 2). Rollback restores the vendor stack. Details in `docs/BUILD.md` |
+
+The 2026-12-14 probe-v2 boot loop is fully diagnosed: a
+`WdfFdoInitWdmGetPhysicalDevice(DeviceInit)` call after
+`WdfDeviceCreate` in `EvtDeviceAdd` (KMDF DeviceInitAPI violation,
+`0x10D` WDF_Violation), compounded by probing automatically at boot.
+The offending code was removed and the probe is now one-shot. Full
+timeline, evidence, and every contributing commit:
+[`docs/DISCOVERY-WDF-VIOLATION.md`](docs/DISCOVERY-WDF-VIOLATION.md).
 
 v0.1 is intentionally observe-only: installing it must not change pointer
 behavior vs. stock. Transforming packets before the device's runtime mode is
@@ -76,16 +86,21 @@ Run it elevated (`install-driver.ps1` flow) to write HKLM settings.
 
 ## Build from source
 
-- Visual Studio 2022 Build Tools (VC++ workload) + Windows SDK/WDK **26100**
+- Visual Studio 2022 (any edition) + Windows SDK/WDK **26100**
   (KMDF 1.31 is pinned in headers, lib dir, and INF — the 26100 default
-  stub 1.33 won't load on Windows 10 19044).
-- `driver\build.cmd` compiles + links `Dll0508Filter.sys`
-  (`/ENTRY:FxDriverEntry`, `WdfDriverEntry.lib` 1.31).
+  stub 1.33 won't load on Windows 10 19044). `driver\build.cmd` discovers
+  VS via `vswhere` and the installed `10.0.26100.*` WDK patch directory.
+- `driver\build.cmd` compiles + links the observe-only
+  `Dll0508Filter.sys` (`/ENTRY:FxDriverEntry`, `WdfDriverEntry.lib` 1.31);
+  `driver\build.cmd probe` builds the one-shot probe variant, and
+  `driver\build.cmd transform` compile-checks the still-gated transform.
 - Catalog/sign: `inf2cat /os:10_VB_X64,10_GE_X64`, then `signtool` with a
   test certificate (full steps in `docs/BUILD.md`).
-- Decoder tests (any C99 compiler): `cl tests\packet_tests.c` or
+- Decoder tests: `tests\build.cmd` (MSVC) or any C99 compiler, e.g.
   `zig cc -std=c99 -Wall -Wextra -o packet_tests.exe packet_tests.c`,
   then run it → `41 checks, 0 failures`.
+- CI: GitHub Actions `build` workflow compiles all three configurations
+  on `windows-2022` and runs the decoder tests.
 
 ## GitLab release pipeline
 
@@ -119,9 +134,11 @@ local analysis copy only).
 - `docs/ARCHITECTURE.md` — stack design, phases, safety rules
 - `docs/PROTOCOL.md` — Linux-documented + vendor packet layouts, unknowns
 - `docs/BUILD.md` — build, test-sign, install, rollback (incl. WinRE rescue)
+- `docs/DISCOVERY-WDF-VIOLATION.md` — root cause of the 2026-12-14 probe boot loop
 - `docs/REA-ANALYSIS.md` — exactly how REA was used and what it produced
 - `evidence/` — REA Evidence JSON + derived strings (no vendor binary)
 - `tools/Get-TouchpadHardware.ps1` — reproduce the hardware evidence
+- `tools/probe-run.ps1` — arm and run the one-shot Phase 2a probe
 - `tools/make-release.ps1` — build the release zip
 
 ## License

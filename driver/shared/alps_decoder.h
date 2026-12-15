@@ -162,6 +162,20 @@ static inline alps_proto_t alps_classify(const uint8_t *e7, const uint8_t *ec)
     return ALPS_PROTO_UNKNOWN;
 }
 
+/*
+ * alps_proto_has_decoder - protocols for which this header provides a
+ * packet decoder. The driver's transform path must refuse to consume
+ * device bytes for any other protocol (V4/V5/V7/V8, PinnacleAG 9-byte):
+ * swallowing packets it cannot parse would break pointer input.
+ */
+static inline int alps_proto_has_decoder(alps_proto_t proto)
+{
+    return proto == ALPS_PROTO_V1 ||
+           proto == ALPS_PROTO_V2 ||
+           proto == ALPS_PROTO_V2_INTERLEAVED ||
+           proto == ALPS_PROTO_V3;
+}
+
 /* Sync check helpers. Bytes 1..5 of every ALPS packet have bit7 clear. */
 static inline int alps_bytes_1_to_5_clear(const uint8_t p[6])
 {

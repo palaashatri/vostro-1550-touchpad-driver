@@ -18,6 +18,6 @@ foreach ($d in $ours) {
 
 pnputil /add-driver "$pkg\Dll0508Filter.inf" /install
 Write-Host "add exit: $LASTEXITCODE (3010 = reboot needed)"
-Write-Host 'REBOOT now: probe v2 runs at boot with stage diagnostics.'
+Write-Host 'REBOOT if pnputil asked for it; then run tools\probe-run.ps1 to arm one probe run.'
 Write-Host "Probe reinstall finished $(Get-Date -Format o)"
 Stop-Transcript
