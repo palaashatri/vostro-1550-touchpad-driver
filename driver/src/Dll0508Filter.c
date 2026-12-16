@@ -57,6 +57,8 @@ Dll0508Filter_WriteULongValue(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
     _In_ PCWSTR ValueName,
     _In_ ULONG Value);
+
+static VOID Dll0508Filter_DelayMs(_In_ LONG Milliseconds);
 #endif
 
 #if DLL0508_ENABLE_TRANSFORM
@@ -220,8 +222,24 @@ Dll0508Filter_WriteULongValue(
     RtlInitUnicodeString(&name, ValueName);
     status = WdfRegistryAssignULong(key, &name, Value);
     if (NT_SUCCESS(status)) {
-        /* The TransformStatus brake only works if it survives a bugcheck. */
-        status = ZwFlushKey(WdfRegistryWdmGetHandle(key));
+        /* Best-effort flush with retries: the TransformStatus brake
+         * only survives a bugcheck if flushed, but early-boot flushes
+         * can fail transiently even when the assign succeeded
+         * (observed live 2026-12-16: assign landed, flush failed,
+         * bring-up aborted, duplicate run braked on the value).
+         * Assign success is what control flow needs this boot;
+         * flush failure only weakens crash persistence. */
+        ULONG attempt;
+
+        for (attempt = 0; attempt < 3; attempt++) {
+            NTSTATUS flushStatus =
+                ZwFlushKey(WdfRegistryWdmGetHandle(key));
+
+            if (NT_SUCCESS(flushStatus)) {
+                break;
+            }
+            Dll0508Filter_DelayMs(100);
+        }
     }
     WdfRegistryClose(key);
     return status;
@@ -1464,20 +1482,36 @@ Dll0508Filter_BringupMain(
     }
     if (enableTransform) {
         /* Brake first: visible to the next boot even if we bugcheck
-         * during register init below. */
-        NTSTATUS st = Dll0508Filter_WriteULongValue(
+         * during register init below. Mark the attempt BEFORE the
+         * write so a duplicate run later this boot does not brake
+         * against our own value (observed live 2026-12-16). */
+        NTSTATUS st;
+
+        InterlockedExchange(&g_AttemptThisBoot, 1);
+        st = Dll0508Filter_WriteULongValue(
             ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_ATTEMPT);
         if (!NT_SUCCESS(st)) {
-            /* Fail closed: without the brake persisted, a bugcheck
-             * during register init would retry on every boot. */
+            /* Fail closed only when the assign itself failed (value
+             * not in the hive at all). Record the exact status. */
+            WCHAR stText[16];
+            static const WCHAR hexDigits[] = L"0123456789abcdef";
+            ULONG i;
+
+            for (i = 0; i < 8; i++) {
+                stText[i] = hexDigits[((ULONG)st >> ((7 - i) * 4)) & 0xF];
+            }
+            stText[8] = L'\0';
+            (void)Dll0508Filter_ProbeWriteValue(
+                ctx, L"Dll0508StatusWriteStatus", stText);
             Dll0508Filter_ProbeStage(ctx, L"status-write-failed", st);
             (void)Dll0508Filter_ProbeWriteValue(ctx,
                                                 L"Dll0508TransformState",
                                                 L"status-write-failed");
+            (void)Dll0508Filter_WriteULongValue(
+                ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_IDLE);
             return;
         }
         statusArmed = TRUE;
-        InterlockedExchange(&g_AttemptThisBoot, 1);
         Dll0508Filter_ProbeStage(ctx, L"attempt-armed", STATUS_SUCCESS);
     }
 #else
