@@ -732,13 +732,13 @@ Dll0508Filter_EvtDeviceD0Exit(
  * current-incarnation pointer so a work item on this context aborts
  * via the superseded check instead of sending on a dying target.
  */
-VOID
+NTSTATUS
 Dll0508Filter_EvtDeviceReleaseHardware(
     _In_ WDFDEVICE Device,
-    _In_ PCM_RESOURCE_LIST ResourceList
+    _In_ WDFCMRESLIST ResourcesTranslated
     )
 {
-    UNREFERENCED_PARAMETER(ResourceList);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
     PAGED_CODE();
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
@@ -753,6 +753,7 @@ Dll0508Filter_EvtDeviceReleaseHardware(
 #else
     UNREFERENCED_PARAMETER(Device);
 #endif
+    return STATUS_SUCCESS;
 }
 
 VOID
