@@ -64,9 +64,10 @@ static VOID Dll0508Filter_DelayMs(_In_ LONG Milliseconds);
 /* Manual-trigger device interface (bring-up IOCTL). The GUID string
  * form is {6D9A4C21-8F3E-4B7A-9C1D-52E84703B592}; tools/manual-bringup.ps1
  * uses it to find the device path. */
-DEFINE_GUID(GUID_DLL0508_BRINGUP,
-            0x6d9a4c21, 0x8f3e, 0x4b7a,
-            0x9c, 0x1d, 0x52, 0xe8, 0x47, 0x03, 0xb5, 0x92);
+static const GUID GUID_DLL0508_BRINGUP = {
+    0x6d9a4c21, 0x8f3e, 0x4b7a,
+    { 0x9c, 0x1d, 0x52, 0xe8, 0x47, 0x03, 0xb5, 0x92 }
+};
 
 /*
  * Driver-wide bring-up state (see Dll0508Filter.h for why this is not
