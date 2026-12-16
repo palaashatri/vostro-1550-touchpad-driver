@@ -308,6 +308,38 @@ Dll0508Filter_ProbeWriteValue(
     return status;
 }
 
+/*
+ * Append-only stage history in the registry (Dll0508Hist00..15 ring +
+ * Dll0508HistNext counter). Unlike the single Dll0508ProbeStage value,
+ * this preserves the ORDER of events across bring-up runs, device
+ * recreations, and even driver reloads within a boot - the single
+ * value only ever showed the last writer ("braked"), hiding which
+ * run wrote what. PASSIVE_LEVEL only (registry access).
+ */
+static VOID
+Dll0508Filter_HistAppend(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR Stage
+    )
+{
+    static const WCHAR prefix[] = L"Dll0508Hist";
+    WCHAR name[16];
+    ULONG next = 0;
+    ULONG slot;
+    ULONG i;
+
+    (void)Dll0508Filter_ReadULongValue(Ctx, L"Dll0508HistNext", 0, &next);
+    slot = next % 16;
+    for (i = 0; i < 11; i++) {
+        name[i] = prefix[i];
+    }
+    name[11] = (WCHAR)(L'0' + (slot / 10));
+    name[12] = (WCHAR)(L'0' + (slot % 10));
+    name[13] = L'\0';
+    (void)Dll0508Filter_ProbeWriteValue(Ctx, name, Stage);
+    (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508HistNext", next + 1);
+}
+
 static VOID
 Dll0508Filter_ProbeStage(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
@@ -326,6 +358,7 @@ Dll0508Filter_ProbeStage(
     statusText[8] = L'\0';
     (void)Dll0508Filter_ProbeWriteValue(Ctx, L"Dll0508ProbeStage", Stage);
     (void)Dll0508Filter_ProbeWriteValue(Ctx, L"Dll0508ProbeStatus", statusText);
+    Dll0508Filter_HistAppend(Ctx, Stage);
 }
 
 static VOID
@@ -442,6 +475,7 @@ Dll0508Filter_EvtDeviceAdd(
                                    &ctx->ProbeWorkItem);
         if (NT_SUCCESS(status)) {
             ProbeGetData(ctx->ProbeWorkItem)->Ctx = ctx;
+            Dll0508Filter_ProbeStage(ctx, L"adddevice", STATUS_SUCCESS);
         } else {
             /* Bring-up is optional diagnostics/experiment; never fail
              * AddDevice. */
@@ -591,6 +625,7 @@ Dll0508Filter_EvtDeviceD0Entry(
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
 
+        Dll0508Filter_ProbeStage(ctx, L"d0entry", STATUS_SUCCESS);
         InterlockedExchange(&ctx->StopInit, 0);
         InterlockedExchange(&ctx->InitStarted, 0);
         /* On resume the hook IOCTL may not be resent; if it was seen
@@ -619,6 +654,8 @@ Dll0508Filter_EvtDeviceD0Exit(
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
         ULONG transformStatus = 0;
+
+        Dll0508Filter_ProbeStage(ctx, L"d0exit", STATUS_SUCCESS);
 
         InterlockedExchange(&ctx->StopInit, 1);
         InterlockedExchange(&ctx->TransformActive, 0);
@@ -1338,8 +1375,11 @@ Dll0508Filter_EvtProbeWorkItem(
      * progress (observed live 2026-12-16: duplicate overwrote
      * stage/state with "braked"). */
     if (InterlockedCompareExchange(&g_BringupActive, 1, 0) != 0) {
+        Dll0508Filter_ProbeStage(ctx, L"wi-duplicate-silent",
+                                 STATUS_SUCCESS);
         return;
     }
+    Dll0508Filter_ProbeStage(ctx, L"wi-enter", STATUS_SUCCESS);
     Dll0508Filter_BringupMain(ctx);
     InterlockedExchange(&g_BringupActive, 0);
 }
