@@ -410,99 +410,6 @@ Dll0508Filter_HistAppend(
     (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508HistNext", next + 1);
 }
 
-/* Boot discriminator: system FILETIME at boot (now - uptime). Stable
- * across device incarnations/driver reloads within one boot, changes
- * every boot - used to tell "attempted earlier this boot" (retry is
- * safe) from "attempted in a previous boot and crashed" (brake). */
-static ULONGLONG
-Dll0508Filter_BootFileTime(VOID)
-{
-    LARGE_INTEGER now;
-
-    KeQuerySystemTime(&now);
-    return (ULONGLONG)now.QuadPart - KeQueryUnbiasedInterruptTime();
-}
-
-static VOID
-Dll0508Filter_FormatHex64(
-    _In_ ULONGLONG Value,
-    _Out_ PWCHAR Text,
-    _In_ ULONG TextChars
-    )
-{
-    static const WCHAR hexDigits[] = L"0123456789abcdef";
-    ULONG i;
-
-    if (TextChars < 17) {
-        if (TextChars > 0) {
-            Text[0] = L'\0';
-        }
-        return;
-    }
-    for (i = 0; i < 16; i++) {
-        Text[i] = hexDigits[(Value >> ((15 - i) * 4)) & 0xF];
-    }
-    Text[16] = L'\0';
-}
-
-static BOOLEAN
-Dll0508Filter_AttemptFromThisBoot(
-    _In_ PDLL0508_FILTER_CONTEXT Ctx
-    )
-{
-    WDFKEY key = NULL;
-    UNICODE_STRING name;
-    UCHAR bufferBytes[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 64];
-    PKEY_VALUE_PARTIAL_INFORMATION info =
-        (PKEY_VALUE_PARTIAL_INFORMATION)bufferBytes;
-    PWCHAR buffer;
-    ULONG resultLength = 0;
-    NTSTATUS status;
-    ULONGLONG value = 0;
-    ULONG i;
-
-    if (Ctx->DeviceHandle == NULL && g_DriverHandle == NULL) {
-        return FALSE;
-    }
-    status = WdfDriverOpenParametersRegistryKey(
-        Dll0508Filter_GetDriverHandle(Ctx),
-        KEY_QUERY_VALUE,
-        WDF_NO_OBJECT_ATTRIBUTES,
-        &key);
-    if (!NT_SUCCESS(status)) {
-        return FALSE;
-    }
-    RtlInitUnicodeString(&name, L"Dll0508AttemptBoot");
-    status = ZwQueryValueKey(WdfRegistryWdmGetHandle(key),
-                             &name,
-                             KeyValuePartialInformation,
-                             info,
-                             sizeof(bufferBytes),
-                             &resultLength);
-    WdfRegistryClose(key);
-    if (!NT_SUCCESS(status) || info->Type != REG_SZ ||
-        info->DataLength < sizeof(WCHAR)) {
-        return FALSE;
-    }
-    buffer = (PWCHAR)info->Data;
-    for (i = 0; i < 16 && (i + 1) * sizeof(WCHAR) <= info->DataLength; i++) {
-        WCHAR c = buffer[i];
-        ULONG nibble;
-
-        if (c >= L'0' && c <= L'9') {
-            nibble = (ULONG)(c - L'0');
-        } else if (c >= L'a' && c <= L'f') {
-            nibble = (ULONG)(c - L'a') + 10;
-        } else if (c >= L'A' && c <= L'F') {
-            nibble = (ULONG)(c - L'A') + 10;
-        } else {
-            return FALSE;
-        }
-        value = (value << 4) | nibble;
-    }
-    return value == Dll0508Filter_BootFileTime() ? TRUE : FALSE;
-}
-
 static VOID
 Dll0508Filter_ProbeStage(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
@@ -1656,7 +1563,6 @@ Dll0508Filter_BringupMain(
 #if DLL0508_ENABLE_TRANSFORM
     BOOLEAN enableTransform = FALSE;
     BOOLEAN statusArmed = FALSE;
-    BOOLEAN regAttempted = FALSE;
     ULONG transformStatus = DLL0508_STATUS_IDLE;
     ULONG scrollStep = DLL0508_DEFAULT_SCROLL_STEP;
     ULONG scrollFlags = 0;
@@ -1738,72 +1644,24 @@ Dll0508Filter_BringupMain(
     if (enableTransform &&
         transformStatus != DLL0508_STATUS_IDLE &&
         g_AttemptThisBoot == 0) {
-        if (Dll0508Filter_AttemptFromThisBoot(ctx)) {
-            /* An earlier incarnation this boot armed and died (device
-             * recreation + driver reload resets the globals, but the
-             * boot FILETIME stamp survives in the registry). This is
-             * not a crashed previous boot: retrying here is safe. */
-            Dll0508Filter_ProbeStage(ctx, L"attempt-same-boot-retry",
-                                     STATUS_SUCCESS);
-            InterlockedExchange(&g_AttemptThisBoot, 1);
-        } else {
-            /* Previous boot's attempt never cleaned up (bugcheck
-             * class): refuse to touch the pad until a human resets
-             * TransformStatus to 0. */
-            Dll0508Filter_ProbeStage(ctx, L"braked-transform-status",
-                                     STATUS_UNSUCCESSFUL);
-            (void)Dll0508Filter_ProbeWriteValue(ctx,
-                                                L"Dll0508TransformState",
-                                                L"braked");
-            return;
-        }
+        /* A previous attempt reached register writes and never cleaned
+         * up (bugcheck class): refuse to touch the pad until a human
+         * resets TransformStatus to 0. The brake is armed only after
+         * identification succeeds (below), so incarnation death during
+         * ident/quiescence leaves status=0 and cannot trip this. */
+        Dll0508Filter_ProbeStage(ctx, L"braked-transform-status",
+                                 STATUS_UNSUCCESSFUL);
+        (void)Dll0508Filter_ProbeWriteValue(ctx,
+                                            L"Dll0508TransformState",
+                                            L"braked");
+        return;
     }
     if (!arm && !enableTransform) {
         Dll0508Filter_ProbeStage(ctx, L"idle-no-arm", STATUS_SUCCESS);
         return;
     }
-    if (enableTransform) {
-        /* Brake first: visible to the next boot even if we bugcheck
-         * during register init below. Mark the attempt BEFORE the
-         * write so a duplicate run later this boot does not brake
-         * against our own value (observed live 2026-12-16). */
-        NTSTATUS st;
-
-        InterlockedExchange(&g_AttemptThisBoot, 1);
-        st = Dll0508Filter_WriteULongValue(
-            ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_ATTEMPT);
-        if (!NT_SUCCESS(st)) {
-            /* Fail closed only when the assign itself failed (value
-             * not in the hive at all). Record the exact status. */
-            WCHAR stText[16];
-            static const WCHAR hexDigits[] = L"0123456789abcdef";
-            ULONG i;
-
-            for (i = 0; i < 8; i++) {
-                stText[i] = hexDigits[((ULONG)st >> ((7 - i) * 4)) & 0xF];
-            }
-            stText[8] = L'\0';
-            (void)Dll0508Filter_ProbeWriteValue(
-                ctx, L"Dll0508StatusWriteStatus", stText);
-            Dll0508Filter_ProbeStage(ctx, L"status-write-failed", st);
-            (void)Dll0508Filter_ProbeWriteValue(ctx,
-                                                L"Dll0508TransformState",
-                                                L"status-write-failed");
-            (void)Dll0508Filter_WriteULongValue(
-                ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_IDLE);
-            return;
-        }
-        statusArmed = TRUE;
-        {
-            WCHAR bootText[20];
-
-            Dll0508Filter_FormatHex64(Dll0508Filter_BootFileTime(),
-                                      bootText, ARRAYSIZE(bootText));
-            (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508AttemptBoot",
-                                                bootText);
-        }
-        Dll0508Filter_ProbeStage(ctx, L"attempt-armed", STATUS_SUCCESS);
-    }
+    /* NOTE: TransformStatus=Attempt is written LATER, after successful
+     * v3 identification and immediately before register writes. */
 #else
     if (!arm) {
         Dll0508Filter_ProbeStage(ctx, L"idle-no-arm", STATUS_SUCCESS);
@@ -1828,11 +1686,6 @@ Dll0508Filter_BringupMain(
         if (!f5Ok) {
             (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
 #if DLL0508_ENABLE_TRANSFORM
-            if (statusArmed) {
-                (void)Dll0508Filter_WriteULongValue(
-                    ctx, DLL0508_TRANSFORM_STATUS_VALUE,
-                    DLL0508_STATUS_IDLE);
-            }
             (void)Dll0508Filter_ProbeWriteValue(ctx,
                                                 L"Dll0508TransformState",
                                                 L"f5-failed");
@@ -1931,11 +1784,26 @@ Dll0508Filter_BringupMain(
         if (!inCmdMode || ctx->StopInit) {
             initOk = FALSE;
         } else {
-            regAttempted = TRUE;
+            /* Arm the brake now - after ident, before any register
+             * write. A bugcheck from here leaves status=1 for the next
+             * boot. Incarnation death before this point never arms.
+             * Mark the attempt BEFORE the write for same-load resumes. */
+            InterlockedExchange(&g_AttemptThisBoot, 1);
+            if (NT_SUCCESS(Dll0508Filter_WriteULongValue(
+                    ctx, DLL0508_TRANSFORM_STATUS_VALUE,
+                    DLL0508_STATUS_ATTEMPT))) {
+                statusArmed = TRUE;
+                Dll0508Filter_ProbeStage(ctx, L"attempt-armed",
+                                         STATUS_SUCCESS);
+            } else {
+                Dll0508Filter_ProbeStage(ctx, L"status-write-failed",
+                                         STATUS_UNSUCCESSFUL);
+            }
             /* Linux alps_hw_init_v3 / alps_absolute_mode_v3 sequence.
              * Each read verifies the pad answered at the right
              * register address before we write it. */
-            initOk = Dll0508Filter_RegRead(ctx, 0x0004, &regVal) &&
+            initOk = statusArmed &&
+                     Dll0508Filter_RegRead(ctx, 0x0004, &regVal) &&
                      Dll0508Filter_RegWrite(ctx, 0x0004,
                                             (UCHAR)(regVal | 0x06)) &&
                      Dll0508Filter_RegRead(ctx, 0x0006, &regVal) &&
@@ -1997,17 +1865,16 @@ Dll0508Filter_BringupMain(
         }
 
         /* Failure: get out of command mode and back to stock stream
-         * mode. TransformStatus stays 1 (brake) if register writes
-         * were attempted - the pad may be in absolute mode already. */
+         * mode. TransformStatus stays 1 (brake) once armed - the pad
+         * may be in absolute mode already. Skip cleanup sends when
+         * superseded: sending on a dying incarnation can wedge. */
         Dll0508Filter_ProbeStage(ctx, L"v3-init-failed",
                                  STATUS_UNSUCCESSFUL);
-        if (inCmdMode) {
-            (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
-        }
-        (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
-        if (statusArmed && !regAttempted) {
-            (void)Dll0508Filter_WriteULongValue(
-                ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_IDLE);
+        if (!Dll0508Filter_IsSuperseded(ctx)) {
+            if (inCmdMode) {
+                (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
+            }
+            (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
         }
         (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508TransformState",
                                             L"failed");
@@ -2016,21 +1883,17 @@ Dll0508Filter_BringupMain(
 #endif /* DLL0508_ENABLE_TRANSFORM */
 
     /* Not initializing: exit command mode if probing entered it, and
-     * always re-enable the device (stock PS/2 stream mode). */
+     * always re-enable the device (stock PS/2 stream mode). Skip the
+     * sends entirely when superseded (dying incarnation). */
     Dll0508Filter_ProbeStage(ctx, L"before-f4", STATUS_SUCCESS);
-    if (inCmdMode) {
-        (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
+    if (!Dll0508Filter_IsSuperseded(ctx)) {
+        if (inCmdMode) {
+            (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
+        }
+        (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
     }
-    (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
 
 #if DLL0508_ENABLE_TRANSFORM
-    if (statusArmed && !regAttempted) {
-        /* Identification never reached register writes and the pad is
-         * back in stock mode: a retry next boot is safe. */
-        (void)Dll0508Filter_WriteULongValue(ctx,
-                                            DLL0508_TRANSFORM_STATUS_VALUE,
-                                            DLL0508_STATUS_IDLE);
-    }
     (void)Dll0508Filter_ProbeWriteValue(
         ctx, L"Dll0508TransformState",
         enableTransform ? L"skipped-not-v3" : L"probe-only");
