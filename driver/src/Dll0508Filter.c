@@ -371,9 +371,14 @@ Dll0508Filter_HistAppend(
 {
     static const WCHAR prefix[] = L"Dll0508Hist";
     WCHAR name[16];
+    WCHAR text[64];
     ULONG next = 0;
     ULONG slot;
     ULONG i;
+    ULONG len = 0;
+    ULONGLONG seconds = KeQueryUnbiasedInterruptTime() / 10000000ULL;
+    WCHAR digits[24];
+    ULONG digitCount = 0;
 
     (void)Dll0508Filter_ReadULongValue(Ctx, L"Dll0508HistNext", 0, &next);
     slot = next % 16;
@@ -383,8 +388,111 @@ Dll0508Filter_HistAppend(
     name[11] = (WCHAR)(L'0' + (slot / 10));
     name[12] = (WCHAR)(L'0' + (slot % 10));
     name[13] = L'\0';
-    (void)Dll0508Filter_ProbeWriteValue(Ctx, name, Stage);
+    /* "stage@seconds-since-boot" - timing distinguishes a timed PnP
+     * device recreation from one triggered by our own sends. */
+    while (Stage[len] != L'\0' && len < ARRAYSIZE(text) - 12) {
+        text[len] = Stage[len];
+        len++;
+    }
+    text[len++] = L'@';
+    if (seconds == 0) {
+        digits[digitCount++] = L'0';
+    }
+    while (seconds > 0) {
+        digits[digitCount++] = (WCHAR)(L'0' + (seconds % 10));
+        seconds /= 10;
+    }
+    while (digitCount > 0) {
+        text[len++] = digits[--digitCount];
+    }
+    text[len] = L'\0';
+    (void)Dll0508Filter_ProbeWriteValue(Ctx, name, text);
     (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508HistNext", next + 1);
+}
+
+/* Boot discriminator: system FILETIME at boot (now - uptime). Stable
+ * across device incarnations/driver reloads within one boot, changes
+ * every boot - used to tell "attempted earlier this boot" (retry is
+ * safe) from "attempted in a previous boot and crashed" (brake). */
+static ULONGLONG
+Dll0508Filter_BootFileTime(VOID)
+{
+    LARGE_INTEGER now;
+
+    KeQuerySystemTime(&now);
+    return (ULONGLONG)now.QuadPart - KeQueryUnbiasedInterruptTime();
+}
+
+static VOID
+Dll0508Filter_FormatHex64(
+    _In_ ULONGLONG Value,
+    _Out_ PWCHAR Text,
+    _In_ ULONG TextChars
+    )
+{
+    static const WCHAR hexDigits[] = L"0123456789abcdef";
+    ULONG i;
+
+    if (TextChars < 17) {
+        if (TextChars > 0) {
+            Text[0] = L'\0';
+        }
+        return;
+    }
+    for (i = 0; i < 16; i++) {
+        Text[i] = hexDigits[(Value >> ((15 - i) * 4)) & 0xF];
+    }
+    Text[16] = L'\0';
+}
+
+static BOOLEAN
+Dll0508Filter_AttemptFromThisBoot(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx
+    )
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    WCHAR buffer[32];
+    ULONG required = 0;
+    NTSTATUS status;
+    ULONGLONG value = 0;
+    ULONG i;
+
+    if (Ctx->DeviceHandle == NULL && g_DriverHandle == NULL) {
+        return FALSE;
+    }
+    status = WdfDriverOpenParametersRegistryKey(
+        Dll0508Filter_GetDriverHandle(Ctx),
+        KEY_QUERY_VALUE,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &key);
+    if (!NT_SUCCESS(status)) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&name, L"Dll0508AttemptBoot");
+    buffer[0] = L'\0';
+    status = WdfRegistryQueryString(key, &name, buffer,
+                                    sizeof(buffer), &required);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(status) || buffer[0] == L'\0') {
+        return FALSE;
+    }
+    for (i = 0; i < 16 && buffer[i] != L'\0'; i++) {
+        WCHAR c = buffer[i];
+        ULONG nibble;
+
+        if (c >= L'0' && c <= L'9') {
+            nibble = (ULONG)(c - L'0');
+        } else if (c >= L'a' && c <= L'f') {
+            nibble = (ULONG)(c - L'a') + 10;
+        } else if (c >= L'A' && c <= L'F') {
+            nibble = (ULONG)(c - L'A') + 10;
+        } else {
+            return FALSE;
+        }
+        value = (value << 4) | nibble;
+    }
+    return value == Dll0508Filter_BootFileTime() ? TRUE : FALSE;
 }
 
 static VOID
@@ -1558,7 +1666,7 @@ Dll0508Filter_BringupMain(
     /* Boot-time incarnation quiescence: PnP recreates the device
      * object seconds after first AddDevice (observed live 2026-12-16,
      * with or without a fresh install). Wait until no AddDevice has
-     * occurred for 5s (30s cap), aborting if superseded meanwhile;
+     * occurred for 20s (45s cap), aborting if superseded meanwhile;
      * the newest incarnation's work item owns bring-up. Sending on a
      * dying incarnation wedges in its tearing-down I/O target. */
     {
@@ -1574,11 +1682,11 @@ Dll0508Filter_BringupMain(
                 return;
             }
             nowTime = KeQueryUnbiasedInterruptTime();
-            if (nowTime - (ULONGLONG)lastAdd >= 50000000ULL) {
-                break; /* 5s quiet (100ns units) */
+            if (nowTime - (ULONGLONG)lastAdd >= 200000000ULL) {
+                break; /* 20s quiet (100ns units) */
             }
-            if (nowTime - startTime >= 300000000ULL) {
-                break; /* 30s cap */
+            if (nowTime - startTime >= 450000000ULL) {
+                break; /* 45s cap */
             }
             Dll0508Filter_DelayMs(250);
         }
@@ -1622,13 +1730,25 @@ Dll0508Filter_BringupMain(
     if (enableTransform &&
         transformStatus != DLL0508_STATUS_IDLE &&
         g_AttemptThisBoot == 0) {
-        /* Previous attempt bugchecked (or never cleaned up): refuse to
-         * touch the pad until a human resets TransformStatus to 0. */
-        Dll0508Filter_ProbeStage(ctx, L"braked-transform-status",
-                                 STATUS_UNSUCCESSFUL);
-        (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508TransformState",
-                                            L"braked");
-        return;
+        if (Dll0508Filter_AttemptFromThisBoot(ctx)) {
+            /* An earlier incarnation this boot armed and died (device
+             * recreation + driver reload resets the globals, but the
+             * boot FILETIME stamp survives in the registry). This is
+             * not a crashed previous boot: retrying here is safe. */
+            Dll0508Filter_ProbeStage(ctx, L"attempt-same-boot-retry",
+                                     STATUS_SUCCESS);
+            InterlockedExchange(&g_AttemptThisBoot, 1);
+        } else {
+            /* Previous boot's attempt never cleaned up (bugcheck
+             * class): refuse to touch the pad until a human resets
+             * TransformStatus to 0. */
+            Dll0508Filter_ProbeStage(ctx, L"braked-transform-status",
+                                     STATUS_UNSUCCESSFUL);
+            (void)Dll0508Filter_ProbeWriteValue(ctx,
+                                                L"Dll0508TransformState",
+                                                L"braked");
+            return;
+        }
     }
     if (!arm && !enableTransform) {
         Dll0508Filter_ProbeStage(ctx, L"idle-no-arm", STATUS_SUCCESS);
@@ -1666,6 +1786,14 @@ Dll0508Filter_BringupMain(
             return;
         }
         statusArmed = TRUE;
+        {
+            WCHAR bootText[20];
+
+            Dll0508Filter_FormatHex64(Dll0508Filter_BootFileTime(),
+                                      bootText, ARRAYSIZE(bootText));
+            (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508AttemptBoot",
+                                                bootText);
+        }
         Dll0508Filter_ProbeStage(ctx, L"attempt-armed", STATUS_SUCCESS);
     }
 #else
@@ -1681,7 +1809,10 @@ Dll0508Filter_BringupMain(
     }
     /* Disable data reporting while we talk to the pad. */
     {
-        BOOLEAN f5Ok = Dll0508Filter_SendEnumCmd(ctx, 0xF5);
+        BOOLEAN f5Ok;
+
+        Dll0508Filter_ProbeStage(ctx, L"before-f5", STATUS_SUCCESS);
+        f5Ok = Dll0508Filter_SendEnumCmd(ctx, 0xF5);
 
         Dll0508Filter_ProbeStage(ctx, L"after-f5",
                                  f5Ok ? STATUS_SUCCESS
