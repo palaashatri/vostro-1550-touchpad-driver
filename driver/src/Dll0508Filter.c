@@ -717,6 +717,12 @@ Dll0508Filter_EvtIoDeviceControl(
     device = WdfIoQueueGetDevice(Queue);
     ctx = FilterGetData(device);
 
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    /* Diagnostic: runs at handler entry; ProbeStatus records the
+     * received control code in hex. */
+    Dll0508Filter_ProbeStage(ctx, L"ioctl-seen", (NTSTATUS)IoControlCode);
+#endif
+
     if (IoControlCode == DLL0508_TRIGGER_BRINGUP_IOCTL) {
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
         if (ctx->ProbeWorkItem != NULL) {

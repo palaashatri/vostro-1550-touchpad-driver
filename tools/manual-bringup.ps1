@@ -40,6 +40,9 @@ if (-not (Test-Path $mech)) {
     exit 1
 }
 
+Start-Transcript -Path (Join-Path $PSScriptRoot 'manual-bringup.log') -Force
+Write-Host "MANUAL_BRINGUP_START $(Get-Date -Format o) Full=$([bool]$Full)"
+
 Write-Host '--- restore point ---'
 $srKey = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\SystemRestore'
 $hadFreq = $null -ne (Get-ItemProperty $srKey -Name 'SystemRestorePointCreationFrequency' -ErrorAction SilentlyContinue)
@@ -76,9 +79,9 @@ using System.Runtime.InteropServices;
 using System.Text;
 public static class Dll0508Trigger {
     [DllImport("setupapi.dll", SetLastError=true)]
-    static extern IntPtr SetupDiGetClassDevs(ref Guid/info, string enumerator, IntPtr hwndParent, uint flags);
+    static extern IntPtr SetupDiGetClassDevs(ref Guid info, string enumerator, IntPtr hwndParent, uint flags);
     [DllImport("setupapi.dll", SetLastError=true)]
-    static extern bool SetupDiEnumDeviceInterfaces(IntPtr devs, IntPtr devInfo, ref Guid/info, uint memberIndex, ref SP_DEVICE_INTERFACE_DATA data);
+    static extern bool SetupDiEnumDeviceInterfaces(IntPtr devs, IntPtr devInfo, ref Guid info, uint memberIndex, ref SP_DEVICE_INTERFACE_DATA data);
     [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
     static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr devs, ref SP_DEVICE_INTERFACE_DATA data, IntPtr detail, uint size, out uint required, ref SP_DEVINFO_DATA info);
     [DllImport("setupapi.dll", SetLastError=true)]
@@ -102,7 +105,9 @@ public static class Dll0508Trigger {
             data.cbSize = (uint)Marshal.SizeOf(data);
             if (!SetupDiEnumDeviceInterfaces(devs, IntPtr.Zero, ref g, 0, ref data)) return null;
             uint required = 0;
-            SetupDiGetDeviceInterfaceDetail(devs, ref data, IntPtr.Zero, 0, out required, ref new SP_DEVINFO_DATA());
+            SP_DEVINFO_DATA info0 = new SP_DEVINFO_DATA();
+            info0.cbSize = (uint)Marshal.SizeOf(info0);
+            SetupDiGetDeviceInterfaceDetail(devs, ref data, IntPtr.Zero, 0, out required, ref info0);
             byte[] buf = new byte[required];
             GCHandle h = GCHandle.Alloc(buf, GCHandleType.Pinned);
             try {
@@ -116,7 +121,7 @@ public static class Dll0508Trigger {
         } finally { SetupDiDestroyDeviceInfoList(devs); }
     }
     public static bool Fire(string path, uint code, out int gle) {
-        IntPtr h = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); // GENERIC_RW, share all, OPEN_EXISTING
+        IntPtr h = CreateFile(path, 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); // GENERIC_WRITE (READ denied by interface ACL), share all, OPEN_EXISTING
         gle = Marshal.GetLastWin32Error();
         if (h == new IntPtr(-1)) return false;
         try {
@@ -134,7 +139,15 @@ try {
     Write-Host "ERROR compiling trigger helper: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
-$path = [Dll0508Trigger]::GetPath($guidStr)
+# Device path from the registry DeviceClasses key (deterministic;
+# SetupDi enumeration proved unreliable here).
+$dcKey = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceClasses\$guidStr"
+$entry = Get-ChildItem $dcKey -ErrorAction SilentlyContinue | Select-Object -First 1
+$path = $null
+if ($entry) {
+    $raw = $entry.PSChildName
+    if ($raw.StartsWith('##?#')) { $path = '\\?\' + $raw.Substring(4) }
+}
 if (-not $path) {
     Write-Host 'ERROR: Dll0508 device interface not found (driver installed? started?)' -ForegroundColor Red
     exit 1
