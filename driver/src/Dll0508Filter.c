@@ -354,7 +354,7 @@ Dll0508Filter_EvtDeviceAdd(
 {
     WDF_OBJECT_ATTRIBUTES deviceAttributes;
     WDF_IO_QUEUE_CONFIG queueConfig;
-    WDF_PNP_POWER_EVENT_CALLBACKS pnpPowerCallbacks;
+    WDF_PNPPOWER_EVENT_CALLBACKS pnpPowerCallbacks;
     NTSTATUS status;
     WDFDEVICE device;
 
@@ -368,7 +368,8 @@ Dll0508Filter_EvtDeviceAdd(
      * Note: the probe arm is NOT read here (see work-item comment). */
     WdfFdoInitSetFilter(DeviceInit);
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_MOUSE);
-    WDF_PNP_POWER_EVENT_CALLBACKS_INIT(&pnpPowerCallbacks);
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpPowerCallbacks);
+    pnpPowerCallbacks.Size = sizeof(pnpPowerCallbacks);
     pnpPowerCallbacks.EvtDeviceD0Entry = Dll0508Filter_EvtDeviceD0Entry;
     pnpPowerCallbacks.EvtDeviceD0Exit = Dll0508Filter_EvtDeviceD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
