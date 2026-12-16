@@ -125,8 +125,11 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     UCHAR CmdReply[8];
     BOOLEAN HookSeen;          /* IOCTL_INTERNAL_I8042_HOOK_MOUSE arrived */
     volatile LONG TotalAcks;   /* every 0xFA byte seen in the ISR hook */
-    volatile LONG BringupActive; /* 1 while a bring-up work item runs */
-    BOOLEAN AttemptThisBoot;   /* this boot already wrote Status=Attempt */
+    /* Bring-up serialization/attempt state is driver-wide (file-scope
+     * globals in the .c), NOT per-device: PnP can recreate the device
+     * object within one boot, and per-context flags reset with it
+     * (observed live 2026-12-16: second incarnation braked against the
+     * first incarnation's TransformStatus=1). */
 #endif
 
 #if DLL0508_ENABLE_PROBE

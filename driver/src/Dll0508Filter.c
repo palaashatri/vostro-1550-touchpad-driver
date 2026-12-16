@@ -64,6 +64,15 @@ static VOID
 Dll0508Filter_TryEnqueueBringup(_In_ PDLL0508_FILTER_CONTEXT Ctx);
 #endif
 
+/*
+ * Driver-wide bring-up state (see Dll0508Filter.h for why this is not
+ * per-device context). Zero-initialized at driver load; survives
+ * device stop/start cycles within a boot, resets on driver reload.
+ */
+static volatile LONG g_BringupActive;
+static volatile LONG g_AttemptThisBoot;
+static volatile LONG g_BringupSeq;
+
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceAdd)
@@ -1317,17 +1326,22 @@ Dll0508Filter_EvtProbeWorkItem(
     )
 {
     PDLL0508_FILTER_CONTEXT ctx = ProbeGetData(WorkItem)->Ctx;
+    LONG seq = InterlockedIncrement(&g_BringupSeq);
 
-    /* Serialize bring-up: a spurious D0 bounce at boot re-enqueues the
-     * work item (see D0Entry); a duplicate must return silently -
-     * touching the shared command state or rewriting the brake/stage
-     * values would corrupt the run in progress (observed live
-     * 2026-12-16: duplicate overwrote stage/state with "braked"). */
-    if (InterlockedCompareExchange(&ctx->BringupActive, 1, 0) != 0) {
+    (void)Dll0508Filter_WriteULongValue(ctx, L"Dll0508BringupSeq",
+                                        (ULONG)seq);
+    /* Serialize bring-up driver-wide: a spurious D0 bounce at boot
+     * re-enqueues the work item (see D0Entry), and PnP may recreate
+     * the device object (fresh context) within one boot. A duplicate
+     * must return silently - touching the shared command state or
+     * rewriting the brake/stage values would corrupt the run in
+     * progress (observed live 2026-12-16: duplicate overwrote
+     * stage/state with "braked"). */
+    if (InterlockedCompareExchange(&g_BringupActive, 1, 0) != 0) {
         return;
     }
     Dll0508Filter_BringupMain(ctx);
-    InterlockedExchange(&ctx->BringupActive, 0);
+    InterlockedExchange(&g_BringupActive, 0);
 }
 
 static VOID
@@ -1395,7 +1409,7 @@ Dll0508Filter_BringupMain(
 
     if (enableTransform &&
         transformStatus != DLL0508_STATUS_IDLE &&
-        !ctx->AttemptThisBoot) {
+        g_AttemptThisBoot == 0) {
         /* Previous attempt bugchecked (or never cleaned up): refuse to
          * touch the pad until a human resets TransformStatus to 0. */
         Dll0508Filter_ProbeStage(ctx, L"braked-transform-status",
@@ -1423,7 +1437,8 @@ Dll0508Filter_BringupMain(
             return;
         }
         statusArmed = TRUE;
-        ctx->AttemptThisBoot = TRUE;
+        InterlockedExchange(&g_AttemptThisBoot, 1);
+        Dll0508Filter_ProbeStage(ctx, L"attempt-armed", STATUS_SUCCESS);
     }
 #else
     if (!arm) {
