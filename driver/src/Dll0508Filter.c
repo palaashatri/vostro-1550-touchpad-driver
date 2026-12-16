@@ -504,10 +504,9 @@ Dll0508Filter_EvtDeviceAdd(
         ctx->DeviceHandle = device;
         (void)InterlockedExchangePointer(&g_CurrentCtx, ctx);
         {
-            LARGE_INTEGER tick;
+            ULONGLONG tick = KeQueryUnbiasedInterruptTime();
 
-            KeQueryUnbiasedInterruptTime(&tick);
-            InterlockedExchange64(&g_LastAddTick, tick.QuadPart);
+            InterlockedExchange64(&g_LastAddTick, (LONGLONG)tick);
         }
 #if DLL0508_ENABLE_TRANSFORM
         ctx->ScrollStep = DLL0508_DEFAULT_SCROLL_STEP;
@@ -1563,10 +1562,9 @@ Dll0508Filter_BringupMain(
      * the newest incarnation's work item owns bring-up. Sending on a
      * dying incarnation wedges in its tearing-down I/O target. */
     {
-        LARGE_INTEGER startTime;
-        LARGE_INTEGER nowTime;
+        ULONGLONG startTime = KeQueryUnbiasedInterruptTime();
+        ULONGLONG nowTime;
 
-        KeQueryUnbiasedInterruptTime(&startTime);
         for (;;) {
             LONGLONG lastAdd = g_LastAddTick;
 
@@ -1575,11 +1573,11 @@ Dll0508Filter_BringupMain(
                                          STATUS_SUCCESS);
                 return;
             }
-            KeQueryUnbiasedInterruptTime(&nowTime);
-            if (nowTime.QuadPart - lastAdd >= 50000000LL) {
+            nowTime = KeQueryUnbiasedInterruptTime();
+            if (nowTime - (ULONGLONG)lastAdd >= 50000000ULL) {
                 break; /* 5s quiet (100ns units) */
             }
-            if (nowTime.QuadPart - startTime.QuadPart >= 300000000LL) {
+            if (nowTime - startTime >= 300000000ULL) {
                 break; /* 30s cap */
             }
             Dll0508Filter_DelayMs(250);
