@@ -80,6 +80,20 @@ static volatile LONG g_BringupSeq;
  * tearing-down I/O target). A work item whose context is no longer
  * current must abort silently; the newest incarnation runs its own. */
 static volatile PVOID g_CurrentCtx;
+/* Driver handle captured in DriverEntry. Registry helpers must use
+ * this, never WdfDeviceGetDriver(deadDeviceHandle): a work item on a
+ * dying incarnation dereferencing its deleted device handle is a
+ * use-after-free (candidate cause of the 2026-12-16 blue screen). */
+static WDFDRIVER g_DriverHandle;
+
+static WDFDRIVER
+Dll0508Filter_GetDriverHandle(_In_ PDLL0508_FILTER_CONTEXT Ctx)
+{
+    if (g_DriverHandle != NULL) {
+        return g_DriverHandle;
+    }
+    return WdfDeviceGetDriver(Ctx->DeviceHandle);
+}
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
@@ -87,7 +101,8 @@ static volatile PVOID g_CurrentCtx;
 #pragma alloc_text(PAGE, Dll0508Filter_EvtIoInternalDeviceControl)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Entry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Exit)
-#pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceRemove)
+#pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceReleaseHardware)
+#pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceSurpriseRemoval)
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
 #pragma alloc_text(PAGE, Dll0508Filter_EvtProbeWorkItem)
 #endif
@@ -108,7 +123,7 @@ DriverEntry(
                              RegistryPath,
                              WDF_NO_OBJECT_ATTRIBUTES,
                              &config,
-                             WDF_NO_HANDLE);
+                             &g_DriverHandle);
     if (!NT_SUCCESS(status)) {
         DLL0508_DBG(("Dll0508Filter: WdfDriverCreate failed 0x%x\n", status));
     }
@@ -187,7 +202,7 @@ Dll0508Filter_ReadULongValue(
         return FALSE;
     }
     status = WdfDriverOpenParametersRegistryKey(
-        WdfDeviceGetDriver(Ctx->DeviceHandle),
+        Dll0508Filter_GetDriverHandle(Ctx),
         KEY_QUERY_VALUE,
         WDF_NO_OBJECT_ATTRIBUTES,
         &key);
@@ -219,7 +234,7 @@ Dll0508Filter_WriteULongValue(
         return STATUS_INVALID_HANDLE;
     }
     status = WdfDriverOpenParametersRegistryKey(
-        WdfDeviceGetDriver(Ctx->DeviceHandle),
+        Dll0508Filter_GetDriverHandle(Ctx),
         KEY_SET_VALUE,
         WDF_NO_OBJECT_ATTRIBUTES,
         &key);
@@ -312,7 +327,7 @@ Dll0508Filter_ProbeWriteValue(
     ULONG lengthChars = 0;
 
     status = WdfDriverOpenParametersRegistryKey(
-        WdfDeviceGetDriver(Ctx->DeviceHandle),
+        Dll0508Filter_GetDriverHandle(Ctx),
         KEY_SET_VALUE,
         WDF_NO_OBJECT_ATTRIBUTES,
         &key);
@@ -439,7 +454,10 @@ Dll0508Filter_EvtDeviceAdd(
     pnpPowerCallbacks.Size = sizeof(pnpPowerCallbacks);
     pnpPowerCallbacks.EvtDeviceD0Entry = Dll0508Filter_EvtDeviceD0Entry;
     pnpPowerCallbacks.EvtDeviceD0Exit = Dll0508Filter_EvtDeviceD0Exit;
-    pnpPowerCallbacks.EvtDeviceRemove = Dll0508Filter_EvtDeviceRemove;
+    pnpPowerCallbacks.EvtDeviceReleaseHardware =
+        Dll0508Filter_EvtDeviceReleaseHardware;
+    pnpPowerCallbacks.EvtDeviceSurpriseRemoval =
+        Dll0508Filter_EvtDeviceSurpriseRemoval;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes,
@@ -707,8 +725,38 @@ Dll0508Filter_EvtDeviceD0Exit(
     return STATUS_SUCCESS;
 }
 
+/*
+ * Incarnation-death signals available in KMDF 1.31 (there is no
+ * EvtDeviceRemove field in WDF_PNPPOWER_EVENT_CALLBACKS): hardware
+ * release on stop/remove, and surprise removal. Both clear the
+ * current-incarnation pointer so a work item on this context aborts
+ * via the superseded check instead of sending on a dying target.
+ */
 VOID
-Dll0508Filter_EvtDeviceRemove(
+Dll0508Filter_EvtDeviceReleaseHardware(
+    _In_ WDFDEVICE Device,
+    _In_ PCM_RESOURCE_LIST ResourceList
+    )
+{
+    UNREFERENCED_PARAMETER(ResourceList);
+    PAGED_CODE();
+
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    {
+        PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
+
+        Dll0508Filter_ProbeStage(ctx, L"devrelease", STATUS_SUCCESS);
+        (void)InterlockedCompareExchangePointer(&g_CurrentCtx,
+                                                NULL,
+                                                ctx);
+    }
+#else
+    UNREFERENCED_PARAMETER(Device);
+#endif
+}
+
+VOID
+Dll0508Filter_EvtDeviceSurpriseRemoval(
     _In_ WDFDEVICE Device
     )
 {
@@ -718,7 +766,7 @@ Dll0508Filter_EvtDeviceRemove(
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
 
-        Dll0508Filter_ProbeStage(ctx, L"devremove", STATUS_SUCCESS);
+        Dll0508Filter_ProbeStage(ctx, L"devsurprise", STATUS_SUCCESS);
         (void)InterlockedCompareExchangePointer(&g_CurrentCtx,
                                                 NULL,
                                                 ctx);
@@ -1482,7 +1530,7 @@ Dll0508Filter_BringupMain(
 #if DLL0508_ENABLE_PROBE
     /* One-shot arm: read + clear + flush BEFORE any command below. */
     arm = Dll0508Filter_ReadAndClearProbeArm(
-        WdfDeviceGetDriver(ctx->DeviceHandle));
+        Dll0508Filter_GetDriverHandle(ctx));
 #endif
 
 #if DLL0508_ENABLE_TRANSFORM
