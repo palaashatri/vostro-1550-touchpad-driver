@@ -92,7 +92,12 @@ Dll0508Filter_GetDriverHandle(_In_ PDLL0508_FILTER_CONTEXT Ctx)
     if (g_DriverHandle != NULL) {
         return g_DriverHandle;
     }
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     return WdfDeviceGetDriver(Ctx->DeviceHandle);
+#else
+    UNREFERENCED_PARAMETER(Ctx);
+    return NULL;
+#endif
 }
 
 #ifdef ALLOC_PRAGMA
