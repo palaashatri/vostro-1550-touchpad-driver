@@ -61,10 +61,12 @@ Dll0508Filter_WriteULongValue(
 static VOID Dll0508Filter_DelayMs(_In_ LONG Milliseconds);
 #endif
 
-#if DLL0508_ENABLE_TRANSFORM
-static VOID
-Dll0508Filter_TryEnqueueBringup(_In_ PDLL0508_FILTER_CONTEXT Ctx);
-#endif
+/* Manual-trigger device interface (bring-up IOCTL). The GUID string
+ * form is {6D9A4C21-8F3E-4B7A-9C1D-52E84703B592}; tools/manual-bringup.ps1
+ * uses it to find the device path. */
+DEFINE_GUID(GUID_DLL0508_BRINGUP,
+            0x6d9a4c21, 0x8f3e, 0x4b7a,
+            0x9c, 0x1d, 0x52, 0xe8, 0x47, 0x03, 0xb5, 0x92);
 
 /*
  * Driver-wide bring-up state (see Dll0508Filter.h for why this is not
@@ -105,6 +107,7 @@ Dll0508Filter_GetDriverHandle(_In_ PDLL0508_FILTER_CONTEXT Ctx)
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceAdd)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtIoInternalDeviceControl)
+#pragma alloc_text(PAGE, Dll0508Filter_EvtIoDeviceControl)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Entry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Exit)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDevicePrepareHardware)
@@ -441,23 +444,6 @@ Dll0508Filter_DelayMs(_In_ LONG Milliseconds)
 }
 #endif /* DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM */
 
-#if DLL0508_ENABLE_TRANSFORM
-/* Enqueue the bring-up work item at most once per D0 cycle. */
-static VOID
-Dll0508Filter_TryEnqueueBringup(
-    _In_ PDLL0508_FILTER_CONTEXT Ctx
-    )
-{
-    if (Ctx->ProbeWorkItem == NULL) {
-        return;
-    }
-    if (InterlockedCompareExchange(&Ctx->InitStarted, 1, 0) != 0) {
-        return;
-    }
-    WdfWorkItemEnqueue(Ctx->ProbeWorkItem);
-}
-#endif
-
 NTSTATUS
 Dll0508Filter_EvtDeviceAdd(
     _In_ WDFDRIVER Driver,
@@ -508,6 +494,7 @@ Dll0508Filter_EvtDeviceAdd(
                                            WdfIoQueueDispatchParallel);
     queueConfig.EvtIoInternalDeviceControl =
         Dll0508Filter_EvtIoInternalDeviceControl;
+    queueConfig.EvtIoDeviceControl = Dll0508Filter_EvtIoDeviceControl;
 
     status = WdfIoQueueCreate(device,
                               &queueConfig,
@@ -516,6 +503,18 @@ Dll0508Filter_EvtDeviceAdd(
     if (!NT_SUCCESS(status)) {
         DLL0508_DBG(("Dll0508Filter: WdfIoQueueCreate failed 0x%x\n", status));
         return status;
+    }
+
+    /* Manual-trigger interface: user mode opens this path and sends
+     * DLL0508_TRIGGER_BRINGUP_IOCTL well after boot (see
+     * EvtIoDeviceControl). Failure only loses the manual trigger. */
+    status = WdfDeviceCreateDeviceInterface(device,
+                                            &GUID_DLL0508_BRINGUP,
+                                            NULL);
+    if (!NT_SUCCESS(status)) {
+        DLL0508_DBG(("Dll0508Filter: create interface failed 0x%x\n",
+                     status));
+        status = STATUS_SUCCESS;
     }
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
@@ -668,18 +667,12 @@ Dll0508Filter_EvtIoInternalDeviceControl(
         hookMouse->IsrRoutine = Dll0508Filter_IsrHook;
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
         ctx->HookSeen = TRUE;
-        /* Stack is connected (i8042prt sends this after CONNECT):
-         * run identification / v3 bring-up from a work item. Safe to
-         * enqueue here - commands are only sent after the work item
-         * has read the arm / EnableTransform gates. */
-#if DLL0508_ENABLE_TRANSFORM
-        Dll0508Filter_TryEnqueueBringup(ctx);
-#elif DLL0508_ENABLE_PROBE
-        if (ctx->ProbeWorkItem != NULL &&
-            InterlockedCompareExchange(&ctx->ProbeStarted, 1, 0) == 0) {
-            WdfWorkItemEnqueue(ctx->ProbeWorkItem);
-        }
-#endif
+        /* Manual-trigger design: do NOT enqueue bring-up at boot.
+         * PnP recreates this device object (and reloads the driver)
+         * seconds after boot; sends from a work item on the dying
+         * incarnation wedged and crashed shutdown/boot repeatedly
+         * (observed live 2026-12-16). Bring-up runs only when the
+         * user fires the device-interface IOCTL well after boot. */
 #endif
         break;
     }
@@ -692,6 +685,49 @@ Dll0508Filter_EvtIoInternalDeviceControl(
         return;
     }
     Dll0508Filter_PassThrough(Request, device);
+}
+
+/*
+ * User-mode manual trigger (device interface). Enqueues the bring-up
+ * work item; the work item itself enforces the one-shot arm + brake
+ * gates, so firing this without an arm is a harmless no-op. This is
+ * the ONLY enqueue site for bring-up (boot callbacks never enqueue):
+ * PnP recreates the device object and reloads the driver seconds
+ * after boot, and sends racing that churn wedged/crashed the machine
+ * repeatedly (observed live 2026-12-16, incl. two system restores).
+ */
+VOID
+Dll0508Filter_EvtIoDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode
+    )
+{
+    WDFDEVICE device;
+    PDLL0508_FILTER_CONTEXT ctx;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+    PAGED_CODE();
+
+    device = WdfIoQueueGetDevice(Queue);
+    ctx = FilterGetData(device);
+
+    if (IoControlCode == DLL0508_TRIGGER_BRINGUP_IOCTL) {
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+        if (ctx->ProbeWorkItem != NULL) {
+            WdfWorkItemEnqueue(ctx->ProbeWorkItem);
+            status = STATUS_SUCCESS;
+        }
+#else
+        UNREFERENCED_PARAMETER(ctx);
+        status = STATUS_NOT_SUPPORTED;
+#endif
+    }
+    WdfRequestComplete(Request, status);
 }
 
 NTSTATUS
@@ -707,15 +743,12 @@ Dll0508Filter_EvtDeviceD0Entry(
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
 
-        Dll0508Filter_ProbeStage(ctx, L"d0entry", STATUS_SUCCESS);
+        /* No registry writes or work-item enqueues from PnP callbacks:
+         * keep this minimal (manual trigger design). StopInit clear
+         * only re-arms the superseded/stop checks for a later manual
+         * trigger after resume. */
         InterlockedExchange(&ctx->StopInit, 0);
         InterlockedExchange(&ctx->InitStarted, 0);
-        /* On resume the hook IOCTL may not be resent; if it was seen
-         * before, re-run bring-up (device resets to stream mode and
-         * needs absolute mode re-programmed). */
-        if (ctx->HookSeen) {
-            Dll0508Filter_TryEnqueueBringup(ctx);
-        }
     }
 #else
     UNREFERENCED_PARAMETER(Device);
@@ -736,8 +769,6 @@ Dll0508Filter_EvtDeviceD0Exit(
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
         ULONG transformStatus = 0;
-
-        Dll0508Filter_ProbeStage(ctx, L"d0exit", STATUS_SUCCESS);
 
         InterlockedExchange(&ctx->StopInit, 1);
         InterlockedExchange(&ctx->TransformActive, 0);
@@ -798,7 +829,6 @@ Dll0508Filter_EvtDeviceReleaseHardware(
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
 
-        Dll0508Filter_ProbeStage(ctx, L"devrelease", STATUS_SUCCESS);
 #if DLL0508_ENABLE_TRANSFORM
         InterlockedExchange(&ctx->StopInit, 1);
 #endif
@@ -823,7 +853,6 @@ Dll0508Filter_EvtDeviceSurpriseRemoval(
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
 
-        Dll0508Filter_ProbeStage(ctx, L"devsurprise", STATUS_SUCCESS);
         (void)InterlockedCompareExchangePointer(&g_CurrentCtx,
                                                 NULL,
                                                 ctx);
@@ -1577,34 +1606,14 @@ Dll0508Filter_BringupMain(
         return;
     }
 #endif
-    /* Boot-time incarnation quiescence: PnP recreates the device
-     * object seconds after first AddDevice (observed live 2026-12-16,
-     * with or without a fresh install). Wait until no AddDevice has
-     * occurred for 20s (45s cap), aborting if superseded meanwhile;
-     * the newest incarnation's work item owns bring-up. Sending on a
-     * dying incarnation wedges in its tearing-down I/O target. */
-    {
-        ULONGLONG startTime = KeQueryUnbiasedInterruptTime();
-        ULONGLONG nowTime;
-
-        for (;;) {
-            LONGLONG lastAdd = g_LastAddTick;
-
-            if (Dll0508Filter_IsSuperseded(ctx)) {
-                Dll0508Filter_ProbeStage(ctx, L"wi-superseded",
-                                         STATUS_SUCCESS);
-                return;
-            }
-            nowTime = KeQueryUnbiasedInterruptTime();
-            if (nowTime - (ULONGLONG)lastAdd >= 200000000ULL) {
-                break; /* 20s quiet (100ns units) */
-            }
-            if (nowTime - startTime >= 450000000ULL) {
-                break; /* 45s cap */
-            }
-            Dll0508Filter_DelayMs(250);
-        }
-    }
+    /* Manual on-demand trigger only (device-interface IOCTL, see
+     * EvtIoDeviceControl): the user fires this well after boot, when
+     * the device incarnation is long stable. Boot-time incarnation
+     * churn (PnP recreates the device object + reloads the driver
+     * seconds after boot - observed live 2026-12-16) is therefore
+     * irrelevant; a short settle + superseded check remain as cheap
+     * insurance against a surprise device restart mid-run. */
+    Dll0508Filter_DelayMs(250);
     if (Dll0508Filter_IsSuperseded(ctx)) {
         Dll0508Filter_ProbeStage(ctx, L"wi-superseded", STATUS_SUCCESS);
         return;
@@ -1641,23 +1650,26 @@ Dll0508Filter_BringupMain(
     ctx->ScrollStep = scrollStep;
     ctx->ScrollFlags = scrollFlags;
 
+    /* Manual trigger only: without the one-shot arm this run is a
+     * no-op. The arm was read+cleared+flushed above, before commands. */
+    if (!arm) {
+        Dll0508Filter_ProbeStage(ctx, L"idle-no-arm", STATUS_SUCCESS);
+        return;
+    }
     if (enableTransform &&
         transformStatus != DLL0508_STATUS_IDLE &&
         g_AttemptThisBoot == 0) {
-        /* A previous attempt reached register writes and never cleaned
-         * up (bugcheck class): refuse to touch the pad until a human
-         * resets TransformStatus to 0. The brake is armed only after
-         * identification succeeds (below), so incarnation death during
-         * ident/quiescence leaves status=0 and cannot trip this. */
+        /* A previous FULL attempt reached register writes and never
+         * cleaned up (bugcheck class): refuse register writes until a
+         * human resets TransformStatus to 0. Ident-only runs
+         * (EnableTransform=0) remain allowed for diagnosis. The brake
+         * is armed only after identification succeeds (below), so
+         * early death leaves status=0 and cannot trip this. */
         Dll0508Filter_ProbeStage(ctx, L"braked-transform-status",
                                  STATUS_UNSUCCESSFUL);
         (void)Dll0508Filter_ProbeWriteValue(ctx,
                                             L"Dll0508TransformState",
                                             L"braked");
-        return;
-    }
-    if (!arm && !enableTransform) {
-        Dll0508Filter_ProbeStage(ctx, L"idle-no-arm", STATUS_SUCCESS);
         return;
     }
     /* NOTE: TransformStatus=Attempt is written LATER, after successful
