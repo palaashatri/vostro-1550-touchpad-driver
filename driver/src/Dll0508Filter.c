@@ -1068,6 +1068,7 @@ Dll0508Filter_SendByteFireForget(
         IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER,
         memory,
         NULL,
+        NULL,
         NULL);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(request);
