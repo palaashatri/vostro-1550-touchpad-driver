@@ -452,8 +452,11 @@ Dll0508Filter_AttemptFromThisBoot(
 {
     WDFKEY key = NULL;
     UNICODE_STRING name;
-    WCHAR buffer[32];
-    ULONG required = 0;
+    UCHAR bufferBytes[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 64];
+    PKEY_VALUE_PARTIAL_INFORMATION info =
+        (PKEY_VALUE_PARTIAL_INFORMATION)bufferBytes;
+    PWCHAR buffer;
+    ULONG resultLength = 0;
     NTSTATUS status;
     ULONGLONG value = 0;
     ULONG i;
@@ -470,14 +473,19 @@ Dll0508Filter_AttemptFromThisBoot(
         return FALSE;
     }
     RtlInitUnicodeString(&name, L"Dll0508AttemptBoot");
-    buffer[0] = L'\0';
-    status = WdfRegistryQueryString(key, &name, buffer,
-                                    sizeof(buffer), &required);
+    status = ZwQueryValueKey(WdfRegistryWdmGetHandle(key),
+                             &name,
+                             KeyValuePartialInformation,
+                             info,
+                             sizeof(bufferBytes),
+                             &resultLength);
     WdfRegistryClose(key);
-    if (!NT_SUCCESS(status) || buffer[0] == L'\0') {
+    if (!NT_SUCCESS(status) || info->Type != REG_SZ ||
+        info->DataLength < sizeof(WCHAR)) {
         return FALSE;
     }
-    for (i = 0; i < 16 && buffer[i] != L'\0'; i++) {
+    buffer = (PWCHAR)info->Data;
+    for (i = 0; i < 16 && (i + 1) * sizeof(WCHAR) <= info->DataLength; i++) {
         WCHAR c = buffer[i];
         ULONG nibble;
 
