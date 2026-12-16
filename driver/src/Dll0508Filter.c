@@ -12,16 +12,27 @@
  * and no packets are altered, so installing this filter does not change
  * pointer behavior vs. the stock PS/2 path.
  *
- * Probe builds (DLL0508_ENABLE_PROBE) additionally send the Phase 2a
+ * Probe builds (DLL0508_ENABLE_PROBE) additionally run the Phase 2a
  * identification sequence, but ONLY when the one-shot ProbeOnConnect
- * registry arm was present: the arm is cleared and flushed in
- * EvtDeviceAdd before any command is sent, so a probe bugcheck cannot
- * boot-loop the machine. The probe never enables packet transform.
+ * registry arm was present: the arm is read, cleared, and flushed in
+ * the bring-up work item before any command is sent (EvtDeviceAdd does
+ * not consume it - the install-time re-enumeration did that before).
+ *
+ * Transform builds (DLL0508_ENABLE_PROBE + DLL0508_ENABLE_TRANSFORM,
+ * pull in the probe workset) additionally put a probed ALPS v3
+ * "Pinnacle" pad into 6-byte absolute mode using the public Linux
+ * alps.c hw_init sequence, then decode position/bitmap packets in the
+ * ISR hook: single finger -> relative motion (buttons included),
+ * two or more fingers -> cursor suppressed and vertical/horizontal
+ * wheel events synthesized from finger movement. Transform activates
+ * only after successful identification AND register init; any failure
+ * exits command mode, re-enables the pad in stock mode, and leaves
+ * TransformStatus=1 as a boot-loop brake (see Dll0508Filter.h).
  */
 #include "Dll0508Filter.h"
 
-#if DLL0508_ENABLE_PROBE
-static VOID Dll0508Filter_ProbeDpcRoutine(
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+static VOID Dll0508Filter_CmdDpcRoutine(
     _In_ PKDPC Dpc,
     _In_opt_ PVOID DeferredContext,
     _In_opt_ PVOID SystemArgument1,
@@ -33,12 +44,35 @@ static VOID Dll0508Filter_CopyWide(
     _Out_ PWCHAR Destination,
     _In_ ULONG DestinationChars,
     _In_ PCWSTR Source);
+
+static BOOLEAN
+Dll0508Filter_ReadULongValue(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR ValueName,
+    _In_ ULONG DefaultValue,
+    _Out_ ULONG *Value);
+
+static NTSTATUS
+Dll0508Filter_WriteULongValue(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR ValueName,
+    _In_ ULONG Value);
+#endif
+
+#if DLL0508_ENABLE_TRANSFORM
+static VOID
+Dll0508Filter_TryEnqueueBringup(_In_ PDLL0508_FILTER_CONTEXT Ctx);
 #endif
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceAdd)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtIoInternalDeviceControl)
+#pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Entry)
+#pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Exit)
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+#pragma alloc_text(PAGE, Dll0508Filter_EvtProbeWorkItem)
+#endif
 #endif
 
 NTSTATUS
@@ -63,7 +97,7 @@ DriverEntry(
     return status;
 }
 
-#if DLL0508_ENABLE_PROBE
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
 #define DLL0508_PROBE_ARM_VALUE_NAME L"ProbeOnConnect"
 
 /*
@@ -73,11 +107,11 @@ DriverEntry(
  * boot. Any failure returns FALSE (fail closed): a probe that cannot be
  * made one-shot is not worth a boot-loop risk.
  *
- * Arm it from user mode with tools/probe-run.ps1 (elevated), which then
- * restarts the device to run EvtDeviceAdd again.
- *
- * Called from EvtDeviceAdd at PASSIVE_LEVEL, before WdfDeviceCreate, so
- * it cannot touch DeviceInit or any post-create state.
+ * Called from the bring-up work item at PASSIVE_LEVEL, before any device
+ * command is sent. Deliberately NOT called from EvtDeviceAdd: AddDevice
+ * runs again at install-time re-enumeration, before the hook IOCTL that
+ * proves the stack is connected, and consumed the arm there (observed
+ * live: ProbeOnConnect read 0 after such a boot, work item never ran).
  */
 static BOOLEAN
 Dll0508Filter_ReadAndClearProbeArm(
@@ -116,7 +150,201 @@ Dll0508Filter_ReadAndClearProbeArm(
     WdfRegistryClose(key);
     return FALSE;
 }
-#endif /* DLL0508_ENABLE_PROBE */
+
+static BOOLEAN
+Dll0508Filter_ReadULongValue(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR ValueName,
+    _In_ ULONG DefaultValue,
+    _Out_ ULONG *Value
+    )
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    ULONG value = DefaultValue;
+    NTSTATUS status;
+
+    *Value = DefaultValue;
+    if (Ctx->DeviceHandle == NULL) {
+        return FALSE;
+    }
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfDeviceGetDriver(Ctx->DeviceHandle),
+        KEY_QUERY_VALUE,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &key);
+    if (!NT_SUCCESS(status)) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&name, ValueName);
+    status = WdfRegistryQueryULong(key, &name, &value);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(status)) {
+        return FALSE;
+    }
+    *Value = value;
+    return TRUE;
+}
+
+static NTSTATUS
+Dll0508Filter_WriteULongValue(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR ValueName,
+    _In_ ULONG Value
+    )
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS status;
+
+    if (Ctx->DeviceHandle == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfDeviceGetDriver(Ctx->DeviceHandle),
+        KEY_SET_VALUE,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &key);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlInitUnicodeString(&name, ValueName);
+    status = WdfRegistryAssignULong(key, &name, Value);
+    if (NT_SUCCESS(status)) {
+        /* The TransformStatus brake only works if it survives a bugcheck. */
+        status = ZwFlushKey(WdfRegistryWdmGetHandle(key));
+    }
+    WdfRegistryClose(key);
+    return status;
+}
+
+static VOID
+Dll0508Filter_CopyWide(
+    _Out_ PWCHAR Destination,
+    _In_ ULONG DestinationChars,
+    _In_ PCWSTR Source
+    )
+{
+    ULONG i = 0;
+
+    if (DestinationChars == 0) {
+        return;
+    }
+    while (Source[i] != L'\0' && i + 1 < DestinationChars) {
+        Destination[i] = Source[i];
+        i++;
+    }
+    Destination[i] = L'\0';
+}
+
+static VOID
+Dll0508Filter_Hex3(
+    _In_ const UCHAR Bytes[3],
+    _Out_ PWCHAR Text,
+    _In_ ULONG TextChars
+    )
+{
+    static const WCHAR hexDigits[] = L"0123456789abcdef";
+    ULONG i;
+
+    if (TextChars < 7) {
+        if (TextChars > 0) {
+            Text[0] = L'\0';
+        }
+        return;
+    }
+    for (i = 0; i < 3; i++) {
+        Text[i * 2] = hexDigits[(Bytes[i] >> 4) & 0xF];
+        Text[i * 2 + 1] = hexDigits[Bytes[i] & 0xF];
+    }
+    Text[6] = L'\0';
+}
+
+static NTSTATUS
+Dll0508Filter_ProbeWriteValue(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR ValueName,
+    _In_ PCWSTR ValueData
+    )
+{
+    /*
+     * Diagnostics live in the driver's own service Parameters key
+     * (HKLM\SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters).
+     * Best-effort: failures only affect diagnostics, never control flow.
+     */
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+    NTSTATUS status;
+    ULONG lengthChars = 0;
+
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfDeviceGetDriver(Ctx->DeviceHandle),
+        KEY_SET_VALUE,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &key);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    RtlInitUnicodeString(&name, ValueName);
+    while (ValueData[lengthChars] != L'\0') {
+        lengthChars++;
+    }
+    status = ZwSetValueKey(WdfRegistryWdmGetHandle(key),
+                           &name,
+                           0,
+                           REG_SZ,
+                           (PVOID)ValueData,
+                           (lengthChars + 1) * sizeof(WCHAR));
+    WdfRegistryClose(key);
+    return status;
+}
+
+static VOID
+Dll0508Filter_ProbeStage(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PCWSTR Stage,
+    _In_ NTSTATUS Status
+    )
+{
+    WCHAR statusText[16];
+    static const WCHAR hexDigits[] = L"0123456789abcdef";
+    ULONG value = (ULONG)Status;
+    ULONG i;
+
+    for (i = 0; i < 8; i++) {
+        statusText[i] = hexDigits[(value >> ((7 - i) * 4)) & 0xF];
+    }
+    statusText[8] = L'\0';
+    (void)Dll0508Filter_ProbeWriteValue(Ctx, L"Dll0508ProbeStage", Stage);
+    (void)Dll0508Filter_ProbeWriteValue(Ctx, L"Dll0508ProbeStatus", statusText);
+}
+
+static VOID
+Dll0508Filter_DelayMs(_In_ LONG Milliseconds)
+{
+    LARGE_INTEGER delay;
+
+    delay.QuadPart = -((LONGLONG)Milliseconds * 10000LL);
+    (void)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
+#endif /* DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM */
+
+#if DLL0508_ENABLE_TRANSFORM
+/* Enqueue the bring-up work item at most once per D0 cycle. */
+static VOID
+Dll0508Filter_TryEnqueueBringup(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx
+    )
+{
+    if (Ctx->ProbeWorkItem == NULL) {
+        return;
+    }
+    if (InterlockedCompareExchange(&Ctx->InitStarted, 1, 0) != 0) {
+        return;
+    }
+    WdfWorkItemEnqueue(Ctx->ProbeWorkItem);
+}
+#endif
 
 NTSTATUS
 Dll0508Filter_EvtDeviceAdd(
@@ -126,28 +354,24 @@ Dll0508Filter_EvtDeviceAdd(
 {
     WDF_OBJECT_ATTRIBUTES deviceAttributes;
     WDF_IO_QUEUE_CONFIG queueConfig;
+    WDF_PNP_POWER_EVENT_CALLBACKS pnpPowerCallbacks;
     NTSTATUS status;
     WDFDEVICE device;
-#if DLL0508_ENABLE_PROBE
-    BOOLEAN probeArmed;
-#endif
 
     UNREFERENCED_PARAMETER(Driver);
     PAGED_CODE();
 
-#if DLL0508_ENABLE_PROBE
-    /* One-shot arm: read + clear + flush BEFORE any device object exists,
-     * so a bugcheck inside the probe work item cannot repeat on the next
-     * boot. Any failure here disarms the probe (fail closed). */
-    probeArmed = Dll0508Filter_ReadAndClearProbeArm(Driver);
-#endif
-
     /* Every DeviceInit API is called before WdfDeviceCreate. The
      * framework consumes (NULLs) DeviceInit on success; touching it
      * afterwards violates the KMDF DeviceInitAPI rule and bugchecks
-     * 0x10D (WDF_Violation). See docs/DISCOVERY-WDF-VIOLATION.md. */
+     * 0x10D (WDF_Violation). See docs/DISCOVERY-WDF-VIOLATION.md.
+     * Note: the probe arm is NOT read here (see work-item comment). */
     WdfFdoInitSetFilter(DeviceInit);
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_MOUSE);
+    WDF_PNP_POWER_EVENT_CALLBACKS_INIT(&pnpPowerCallbacks);
+    pnpPowerCallbacks.EvtDeviceD0Entry = Dll0508Filter_EvtDeviceD0Entry;
+    pnpPowerCallbacks.EvtDeviceD0Exit = Dll0508Filter_EvtDeviceD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes,
                                             DLL0508_FILTER_CONTEXT);
@@ -175,41 +399,48 @@ Dll0508Filter_EvtDeviceAdd(
         return status;
     }
 
-#if DLL0508_ENABLE_PROBE
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(device);
+        WDF_WORKITEM_CONFIG workConfig;
+        WDF_OBJECT_ATTRIBUTES workAttributes;
 
         ctx->DeviceHandle = device;
-        ctx->ProbeArmed = probeArmed;
-        KeInitializeEvent(&ctx->ProbeEvent, SynchronizationEvent, FALSE);
-        KeInitializeDpc(&ctx->ProbeDpc,
-                        Dll0508Filter_ProbeDpcRoutine,
+#if DLL0508_ENABLE_TRANSFORM
+        ctx->ScrollStep = DLL0508_DEFAULT_SCROLL_STEP;
+#endif
+#if DLL0508_ENABLE_PROBE
+        /* Bring-up work item exists; the arm itself is read (and
+         * cleared) inside the work item, not here. */
+        ctx->ProbeArmed = TRUE;
+#endif
+        KeInitializeEvent(&ctx->CmdEvent, SynchronizationEvent, FALSE);
+        KeInitializeDpc(&ctx->CmdDpc,
+                        Dll0508Filter_CmdDpcRoutine,
                         ctx);
-        if (probeArmed) {
-            WDF_WORKITEM_CONFIG workConfig;
-            WDF_OBJECT_ATTRIBUTES workAttributes;
 
-            WDF_WORKITEM_CONFIG_INIT(&workConfig,
-                                     Dll0508Filter_EvtProbeWorkItem);
-            /* The probe blocks for seconds (sends + reply waits); do not
-             * hold the device serialization lock while doing so. */
-            workConfig.AutomaticSerialization = FALSE;
-            WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
-                &workAttributes, DLL0508_PROBE_WORK_CONTEXT);
-            workAttributes.ParentObject = device;
-            status = WdfWorkItemCreate(&workConfig,
-                                       &workAttributes,
-                                       &ctx->ProbeWorkItem);
-            if (NT_SUCCESS(status)) {
-                ProbeGetData(ctx->ProbeWorkItem)->Ctx = ctx;
-            } else {
-                /* Probe is optional diagnostics; never fail AddDevice. */
-                DLL0508_DBG(("Dll0508Filter: probe workitem failed 0x%x\n",
-                             status));
-                status = STATUS_SUCCESS;
-                ctx->ProbeWorkItem = NULL;
-                ctx->ProbeArmed = FALSE;
-            }
+        WDF_WORKITEM_CONFIG_INIT(&workConfig,
+                                 Dll0508Filter_EvtProbeWorkItem);
+        /* Bring-up blocks for seconds (sends + reply waits); do not
+         * hold the device serialization lock while doing so. */
+        workConfig.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(
+            &workAttributes, DLL0508_PROBE_WORK_CONTEXT);
+        workAttributes.ParentObject = device;
+        status = WdfWorkItemCreate(&workConfig,
+                                   &workAttributes,
+                                   &ctx->ProbeWorkItem);
+        if (NT_SUCCESS(status)) {
+            ProbeGetData(ctx->ProbeWorkItem)->Ctx = ctx;
+        } else {
+            /* Bring-up is optional diagnostics/experiment; never fail
+             * AddDevice. */
+            DLL0508_DBG(("Dll0508Filter: workitem failed 0x%x\n", status));
+            status = STATUS_SUCCESS;
+            ctx->ProbeWorkItem = NULL;
+#if DLL0508_ENABLE_PROBE
+            ctx->ProbeArmed = FALSE;
+#endif
         }
     }
 #endif
@@ -309,17 +540,20 @@ Dll0508Filter_EvtIoInternalDeviceControl(
         ctx->QueueMousePacket = hookMouse->QueueMousePacket;
         hookMouse->Context = ctx;
         hookMouse->IsrRoutine = Dll0508Filter_IsrHook;
-#if DLL0508_ENABLE_PROBE
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+        ctx->HookSeen = TRUE;
         /* Stack is connected (i8042prt sends this after CONNECT):
-         * run the one-time identification probe from a work item. Only
-         * when the one-shot registry arm was present and cleared in
-         * EvtDeviceAdd; otherwise this build behaves like observe-only. */
-        if (ctx->ProbeArmed &&
-            ctx->ProbeWorkItem != NULL &&
+         * run identification / v3 bring-up from a work item. Safe to
+         * enqueue here - commands are only sent after the work item
+         * has read the arm / EnableTransform gates. */
+#if DLL0508_ENABLE_TRANSFORM
+        Dll0508Filter_TryEnqueueBringup(ctx);
+#elif DLL0508_ENABLE_PROBE
+        if (ctx->ProbeWorkItem != NULL &&
             InterlockedCompareExchange(&ctx->ProbeStarted, 1, 0) == 0) {
-            ctx->ProbeArmed = FALSE;
             WdfWorkItemEnqueue(ctx->ProbeWorkItem);
         }
+#endif
 #endif
         break;
     }
@@ -333,6 +567,235 @@ Dll0508Filter_EvtIoInternalDeviceControl(
     }
     Dll0508Filter_PassThrough(Request, device);
 }
+
+NTSTATUS
+Dll0508Filter_EvtDeviceD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState
+    )
+{
+    UNREFERENCED_PARAMETER(PreviousState);
+    PAGED_CODE();
+
+#if DLL0508_ENABLE_TRANSFORM
+    {
+        PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
+
+        InterlockedExchange(&ctx->StopInit, 0);
+        InterlockedExchange(&ctx->InitStarted, 0);
+        /* On resume the hook IOCTL may not be resent; if it was seen
+         * before, re-run bring-up (device resets to stream mode and
+         * needs absolute mode re-programmed). */
+        if (ctx->HookSeen) {
+            Dll0508Filter_TryEnqueueBringup(ctx);
+        }
+    }
+#else
+    UNREFERENCED_PARAMETER(Device);
+#endif
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+Dll0508Filter_EvtDeviceD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState
+    )
+{
+    UNREFERENCED_PARAMETER(TargetState);
+    PAGED_CODE();
+
+#if DLL0508_ENABLE_TRANSFORM
+    {
+        PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
+        ULONG transformStatus = 0;
+
+        InterlockedExchange(&ctx->StopInit, 1);
+        InterlockedExchange(&ctx->TransformActive, 0);
+        ctx->PacketLen = 0;
+        ctx->MultiPending = FALSE;
+        ctx->PositionValid = FALSE;
+        ctx->ScrollActive = FALSE;
+        /* Clean exit: allow the next boot to re-initialize. A bugcheck
+         * skips this callback, leaving 1/2 behind as the brake. */
+        if (Dll0508Filter_ReadULongValue(ctx,
+                                         DLL0508_TRANSFORM_STATUS_VALUE,
+                                         DLL0508_STATUS_IDLE,
+                                         &transformStatus) &&
+            transformStatus == DLL0508_STATUS_ACTIVE) {
+            (void)Dll0508Filter_WriteULongValue(
+                ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_IDLE);
+        }
+    }
+#else
+    UNREFERENCED_PARAMETER(Device);
+#endif
+    return STATUS_SUCCESS;
+}
+
+#if DLL0508_ENABLE_TRANSFORM
+static VOID
+Dll0508Filter_QueueInput(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PMOUSE_INPUT_DATA CurrentInput,
+    _In_ USHORT Flags,
+    _In_ USHORT ButtonFlags,
+    _In_ USHORT ButtonData,
+    _In_ LONG LastX,
+    _In_ LONG LastY
+    )
+{
+    CurrentInput->Flags = Flags;
+    CurrentInput->ButtonFlags = ButtonFlags;
+    CurrentInput->ButtonData = ButtonData;
+    CurrentInput->RawButtons = 0;
+    CurrentInput->ExtraInformation = 0;
+    CurrentInput->LastX = LastX;
+    CurrentInput->LastY = LastY;
+    Ctx->QueueMousePacket(Ctx->CallContext);
+}
+
+/*
+ * Report one decoded v3 position packet. fingers >= 2 comes from a
+ * following bitmap packet (semi-MT): cursor motion is suppressed and
+ * finger movement becomes wheel events (step accumulators, one
+ * WHEEL_DELTA per ScrollStep counts of pad travel). Single finger:
+ * relative deltas. ALPS y grows downward from the pad top (same
+ * orientation as Windows relative LastY, positive down), so deltas
+ * are taken directly; dyUp below is only used for wheel direction
+ * (fingers toward the pad top = scroll up = positive wheel data).
+ */
+static VOID
+Dll0508Filter_ReportPosition(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PMOUSE_INPUT_DATA CurrentInput,
+    _In_ const alps_packet_t *Pos,
+    _In_ LONG Fingers
+    )
+{
+    UCHAR buttons = (UCHAR)((Pos->button_left ? 0x01 : 0) |
+                            (Pos->button_right ? 0x02 : 0) |
+                            (Pos->button_middle ? 0x04 : 0));
+    UCHAR changed = (UCHAR)(buttons ^ Ctx->PrevButtons);
+    USHORT buttonFlags = 0;
+
+    if (changed & 0x01) {
+        buttonFlags |= (buttons & 0x01)
+            ? MOUSE_LEFT_BUTTON_DOWN : MOUSE_LEFT_BUTTON_UP;
+    }
+    if (changed & 0x02) {
+        buttonFlags |= (buttons & 0x02)
+            ? MOUSE_RIGHT_BUTTON_DOWN : MOUSE_RIGHT_BUTTON_UP;
+    }
+    if (changed & 0x04) {
+        buttonFlags |= (buttons & 0x04)
+            ? MOUSE_MIDDLE_BUTTON_DOWN : MOUSE_MIDDLE_BUTTON_UP;
+    }
+
+    if (Fingers >= 2) {
+        /* No cursor resync jump when dropping back to one finger. */
+        Ctx->PositionValid = FALSE;
+        if (!Ctx->ScrollActive) {
+            Ctx->ScrollActive = TRUE;
+            Ctx->ScrollLastX = (LONG)Pos->x;
+            Ctx->ScrollLastY = (LONG)Pos->y;
+            Ctx->ScrollAccumX = 0;
+            Ctx->ScrollAccumY = 0;
+            if (buttonFlags != 0) {
+                Dll0508Filter_QueueInput(Ctx, CurrentInput,
+                                         MOUSE_MOVE_RELATIVE,
+                                         buttonFlags, 0, 0, 0);
+            }
+        } else {
+            LONG dx = (LONG)Pos->x - Ctx->ScrollLastX;
+            LONG dyUp = Ctx->ScrollLastY - (LONG)Pos->y;
+            LONG step = (Ctx->ScrollStep != 0)
+                ? (LONG)Ctx->ScrollStep
+                : (LONG)DLL0508_DEFAULT_SCROLL_STEP;
+            LONG wheelY = 0;
+            LONG wheelX = 0;
+
+            Ctx->ScrollLastX = (LONG)Pos->x;
+            Ctx->ScrollLastY = (LONG)Pos->y;
+            if (Ctx->ScrollFlags & 0x01) {
+                dyUp = -dyUp;
+            }
+            if (Ctx->ScrollFlags & 0x02) {
+                dx = -dx;
+            }
+            Ctx->ScrollAccumY += dyUp;
+            Ctx->ScrollAccumX += dx;
+            while (Ctx->ScrollAccumY >= step) {
+                wheelY++;
+                Ctx->ScrollAccumY -= step;
+            }
+            while (Ctx->ScrollAccumY <= -step) {
+                wheelY--;
+                Ctx->ScrollAccumY += step;
+            }
+            while (Ctx->ScrollAccumX >= step) {
+                wheelX++;
+                Ctx->ScrollAccumX -= step;
+            }
+            while (Ctx->ScrollAccumX <= -step) {
+                wheelX--;
+                Ctx->ScrollAccumX += step;
+            }
+            if (wheelY != 0) {
+                Dll0508Filter_QueueInput(
+                    Ctx, CurrentInput, MOUSE_MOVE_RELATIVE, buttonFlags,
+                    (USHORT)(wheelY * DLL0508_WHEEL_DELTA), 0, 0);
+                InterlockedIncrement(&Ctx->WheelEvents);
+                buttonFlags = 0;
+            }
+            if (wheelX != 0) {
+                Dll0508Filter_QueueInput(
+                    Ctx, CurrentInput,
+                    (USHORT)(MOUSE_MOVE_RELATIVE | MOUSE_HWHEEL),
+                    buttonFlags,
+                    (USHORT)(wheelX * DLL0508_WHEEL_DELTA), 0, 0);
+                InterlockedIncrement(&Ctx->WheelEvents);
+                buttonFlags = 0;
+            }
+            if (buttonFlags != 0) {
+                Dll0508Filter_QueueInput(Ctx, CurrentInput,
+                                         MOUSE_MOVE_RELATIVE,
+                                         buttonFlags, 0, 0, 0);
+            }
+        }
+    } else {
+        Ctx->ScrollActive = FALSE;
+        Ctx->ScrollAccumX = 0;
+        Ctx->ScrollAccumY = 0;
+        if (Pos->z == 0) {
+            /* Lift: resync so the next touch does not jump. */
+            Ctx->PositionValid = FALSE;
+            if (buttonFlags != 0) {
+                Dll0508Filter_QueueInput(Ctx, CurrentInput,
+                                         MOUSE_MOVE_RELATIVE,
+                                         buttonFlags, 0, 0, 0);
+            }
+        } else {
+            LONG dx = 0;
+            LONG dy = 0;
+
+            if (Ctx->PositionValid) {
+                dx = (LONG)Pos->x - Ctx->PrevX;
+                dy = (LONG)Pos->y - Ctx->PrevY;
+            }
+            Dll0508Filter_QueueInput(Ctx, CurrentInput,
+                                     MOUSE_MOVE_RELATIVE,
+                                     buttonFlags, 0, dx, dy);
+            Ctx->PositionValid = TRUE;
+        }
+    }
+
+    Ctx->PrevX = (LONG)Pos->x;
+    Ctx->PrevY = (LONG)Pos->y;
+    Ctx->PrevButtons = buttons;
+    Ctx->FingerCount = Fingers;
+}
+#endif /* DLL0508_ENABLE_TRANSFORM */
 
 BOOLEAN
 Dll0508Filter_IsrHook(
@@ -362,33 +825,33 @@ Dll0508Filter_IsrHook(
         InterlockedIncrement(&ctx->ObservedBytes);
     }
 
-#if DLL0508_ENABLE_PROBE
-    /* Probe reply collection (Phase 2a): while the probe thread expects
-     * replies, capture data bytes and swallow them so i8042prt does not
-     * assemble them into mouse packets. 0xFA (command ACK) and 0xFE
-     * (RESEND) are command-protocol bytes, never valid E6/E7/EC report
-     * bytes, so they are swallowed without counting toward the reply. */
-    if (ctx->ProbeState == 1 && DataByte != NULL) {
-        UCHAR probeByte = *DataByte;
-        if (probeByte == 0xFA || probeByte == 0xFE) {
-            *ContinueProcessing = FALSE;
-            return TRUE;
-        }
-        {
-            LONG probeIndex = InterlockedIncrement(&ctx->ProbeReceived) - 1;
-            if (probeIndex < 3) {
-                ctx->ProbeReply[probeIndex] = probeByte;
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    /* Command reply collection: while a bring-up transaction expects
+     * replies, capture data bytes and swallow them so i8042prt does
+     * not assemble them into mouse packets. 0xFA (ACK) and 0xFE
+     * (RESEND) are command-protocol bytes, never valid reply data, so
+     * they are swallowed without counting. Transactions expecting no
+     * data still swallow protocol bytes (and anything else the
+     * disabled pad emits) until the sender clears CmdState. */
+    if (ctx->CmdState == 1 && DataByte != NULL) {
+        UCHAR cmdByte = *DataByte;
+
+        if (cmdByte != 0xFA && cmdByte != 0xFE) {
+            LONG cmdIndex = InterlockedIncrement(&ctx->CmdReceived) - 1;
+            if (cmdIndex >= 0 && cmdIndex < (LONG)ARRAYSIZE(ctx->CmdReply)) {
+                ctx->CmdReply[cmdIndex] = cmdByte;
             }
-            if (probeIndex + 1 == ctx->ProbeExpected) {
-                /* KeSetEvent is DISPATCH_LEVEL-max; the ISR hook runs at
-                 * DIRQL. Queue the DPC (legal at DIRQL) to signal. Exact
-                 * match only: extra bytes must not queue a stale signal
-                 * for the next probe entry. */
-                (void)KeInsertQueueDpc(&ctx->ProbeDpc, NULL, NULL);
+            if (ctx->CmdExpected > 0 &&
+                cmdIndex + 1 == ctx->CmdExpected) {
+                /* KeSetEvent is DISPATCH_LEVEL-max; the ISR hook runs
+                 * at DIRQL. Queue the DPC (legal at DIRQL) to signal.
+                 * Exact match only: extra bytes must not queue a stale
+                 * signal for the next transaction. */
+                (void)KeInsertQueueDpc(&ctx->CmdDpc, NULL, NULL);
             }
-            *ContinueProcessing = FALSE;
-            return TRUE;
         }
+        *ContinueProcessing = FALSE;
+        return TRUE;
     }
 #endif
 
@@ -408,113 +871,86 @@ Dll0508Filter_IsrHook(
 
 #if DLL0508_ENABLE_TRANSFORM
     /*
-     * Transform path (gated OFF until Phase 2b mode-init exists).
-     *
-     * TransformActive is never set by the probe: the probe only leaves
-     * the device in stock PS/2 mode, so its 3-byte packets must keep
-     * flowing to i8042prt untouched. Only future code that has actually
-     * put the device into an ALPS mode with a decoder may set this flag.
+     * Transform path: only active after probed v3 identification and
+     * successful register init (TransformActive set by the work item).
      *
      * Reporting contract: fill *CurrentInput, call QueueMousePacket
      * with the saved CallContext, then set *ContinueProcessing=FALSE
-     * so i8042prt does not also parse the byte as a PS/2 packet.
-     * Probing (Phase 2) must complete with transform disabled: command
-     * responses also arrive as data bytes, and consuming them here
-     * would corrupt the probe.
+     * so i8042prt does not also parse the byte as a PS/2 packet
+     * (the pad emits 6-byte ALPS packets i8042prt cannot parse).
+     *
+     * v3 packet pairing (kernel alps_process_touchpad_packet_v3_v5):
+     * a position packet with byte4 bit6 set (multi_touch) is followed
+     * by a bitmap packet carrying the finger count for that position;
+     * buffer it until the bitmap arrives. A following position packet
+     * instead just clears the pending flag and is processed normally.
+     * Trackstick packets (p[5]==0x3f) are swallowed (this pad model
+     * has no trackstick; if one appears, loss is safer than garbage).
      */
     if (ctx->TransformActive &&
-        alps_proto_has_decoder(ctx->Proto) &&
+        ctx->Proto == ALPS_PROTO_V3 &&
         DataByte != NULL &&
         CurrentInput != NULL && ctx->QueueMousePacket != NULL) {
         alps_packet_t pkt;
-        USHORT flags = 0;
 
+        if (ctx->PacketLen >= sizeof(ctx->Packet)) {
+            ctx->PacketLen = 0;
+        }
         ctx->Packet[ctx->PacketLen++] = *DataByte;
-        if (ctx->PacketLen == sizeof(ctx->Packet)) {
-            if (alps_decode(ctx->Proto, ctx->Packet,
-                            sizeof(ctx->Packet), &pkt) &&
-                pkt.kind == ALPS_PACKET_POSITION) {
-#if DLL0508_EMIT_ABSOLUTE
-                uint32_t xMax = alps_proto_range[ctx->Proto].x_max;
-                uint32_t yMax = alps_proto_range[ctx->Proto].y_max;
-                if (xMax != 0 && yMax != 0) {
-                    /* Microsoft absolute scaling: value * 0xFFFF / max.
-                     * Y is inverted: ALPS y grows downward from the pad
-                     * top; absolute mouse coords grow upward from the
-                     * bottom-left. Validate on hardware before using. */
-                    CurrentInput->LastX =
-                        (LONG)((pkt.x * 0xFFFFu) / xMax);
-                    CurrentInput->LastY =
-                        (LONG)(((yMax -
-                                 (pkt.y <= yMax ? pkt.y : yMax)) *
-                                0xFFFFu) / yMax);
-                    flags = MOUSE_MOVE_ABSOLUTE;
-                } else {
-                    CurrentInput->LastX = 0;
-                    CurrentInput->LastY = 0;
-                    flags = MOUSE_MOVE_RELATIVE;
-                }
-#else
-                /* Relative deltas. Y inverted for the same reason as
-                 * above (ALPS y down vs. mouse motion y up). */
-                if (ctx->PositionValid) {
-                    CurrentInput->LastX = (LONG)pkt.x - ctx->PrevX;
-                    CurrentInput->LastY = ctx->PrevY - (LONG)pkt.y;
-                } else {
-                    CurrentInput->LastX = 0;
-                    CurrentInput->LastY = 0;
-                }
-                flags = MOUSE_MOVE_RELATIVE;
-#endif
-                {
-                    UCHAR buttons = (UCHAR)(
-                        (pkt.button_left ? 0x01 : 0) |
-                        (pkt.button_right ? 0x02 : 0) |
-                        (pkt.button_middle ? 0x04 : 0));
-                    UCHAR changed = (UCHAR)(buttons ^ ctx->PrevButtons);
-                    USHORT buttonFlags = 0;
-
-                    if (changed & 0x01) {
-                        buttonFlags |= (buttons & 0x01)
-                            ? MOUSE_LEFT_BUTTON_DOWN : MOUSE_LEFT_BUTTON_UP;
-                    }
-                    if (changed & 0x02) {
-                        buttonFlags |= (buttons & 0x02)
-                            ? MOUSE_RIGHT_BUTTON_DOWN : MOUSE_RIGHT_BUTTON_UP;
-                    }
-                    if (changed & 0x04) {
-                        buttonFlags |= (buttons & 0x04)
-                            ? MOUSE_MIDDLE_BUTTON_DOWN : MOUSE_MIDDLE_BUTTON_UP;
-                    }
-                    CurrentInput->Flags = flags;
-                    CurrentInput->ButtonFlags = buttonFlags;
-                    CurrentInput->ButtonData = 0;
-                    CurrentInput->RawButtons = 0;
-                    CurrentInput->ExtraInformation = 0;
-                    ctx->PrevButtons = buttons;
-                    ctx->PrevX = (LONG)pkt.x;
-                    ctx->PrevY = (LONG)pkt.y;
-                    ctx->PositionValid = TRUE;
-                }
-                ctx->QueueMousePacket(ctx->CallContext);
-                ctx->PacketLen = 0;
-                *ContinueProcessing = FALSE;
-                return TRUE;
-            }
-            /* Resync: drop the oldest byte and retry on the next bytes.
-             * The dropped byte is not passed to i8042prt; in transform
-             * mode the device emits only ALPS packets, so no stock
-             * packet state is disturbed. */
-            ctx->Packet[0] = ctx->Packet[1];
-            ctx->Packet[1] = ctx->Packet[2];
-            ctx->Packet[2] = ctx->Packet[3];
-            ctx->Packet[3] = ctx->Packet[4];
-            ctx->Packet[4] = ctx->Packet[5];
-            ctx->PacketLen = 5;
+        if (ctx->PacketLen < sizeof(ctx->Packet)) {
+            /* Partial packet: swallow the byte while assembling. */
             *ContinueProcessing = FALSE;
             return TRUE;
         }
-        /* Partial packet: swallow the byte while assembling. */
+        if (!alps_decode_v3(ctx->Packet, &pkt)) {
+            /* Resync: drop the oldest byte, retry on subsequent bytes.
+             * The dropped byte is not passed to i8042prt; in transform
+             * mode the device emits only ALPS packets. */
+            ULONG i;
+            InterlockedIncrement(&ctx->SyncErrors);
+            for (i = 0; i + 1 < sizeof(ctx->Packet); i++) {
+                ctx->Packet[i] = ctx->Packet[i + 1];
+            }
+            ctx->PacketLen = (ULONG)sizeof(ctx->Packet) - 1;
+            ctx->MultiPending = FALSE;
+            *ContinueProcessing = FALSE;
+            return TRUE;
+        }
+        InterlockedIncrement(&ctx->ValidPackets);
+        ctx->PacketLen = 0;
+        if (pkt.kind == ALPS_PACKET_TRACKSTICK) {
+            ctx->MultiPending = FALSE;
+            *ContinueProcessing = FALSE;
+            return TRUE;
+        }
+        if (pkt.kind == ALPS_PACKET_BITMAP) {
+            if (ctx->MultiPending) {
+                alps_packet_t pos;
+                LONG fingers = (LONG)alps_v3_bitmap_finger_count(
+                    pkt.x_map, pkt.y_map);
+
+                ctx->MultiPending = FALSE;
+                if (alps_decode_v3(ctx->MultiData, &pos) &&
+                    pos.kind == ALPS_PACKET_POSITION) {
+                    Dll0508Filter_ReportPosition(ctx, CurrentInput,
+                                                 &pos, fingers);
+                }
+            }
+            *ContinueProcessing = FALSE;
+            return TRUE;
+        }
+        /* Position packet. */
+        if (pkt.multi_touch) {
+            ULONG i;
+            for (i = 0; i < sizeof(ctx->MultiData); i++) {
+                ctx->MultiData[i] = ctx->Packet[i];
+            }
+            ctx->MultiPending = TRUE;
+            *ContinueProcessing = FALSE;
+            return TRUE;
+        }
+        ctx->MultiPending = FALSE;
+        Dll0508Filter_ReportPosition(ctx, CurrentInput, &pkt, 0);
         *ContinueProcessing = FALSE;
         return TRUE;
     }
@@ -551,21 +987,22 @@ Dll0508Filter_ServiceCallback(
         InputDataConsumed);
 }
 
-#if DLL0508_ENABLE_PROBE
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
 /*
- * Phase 2a identification probe (docs/PHASE2.md).
+ * Bring-up work item: Phase 2a identification, and (transform builds
+ * with EnableTransform=1) the Linux ALPS v3 absolute-mode init.
  *
- * Sequence (vendor queue entries, DAT_00082af0 table):
+ * Identification sequence (vendor queue entries, DAT_00082af0 table):
  *   F5 (disable), E6 E6 E9 -> 3 reply bytes (E6 report),
- *   E7 E7 E7 E9 -> 3 (E7 signature), EC EC EC E9 -> 3 (EC report),
- *   EA (exit command mode / stream), F4 (enable, always).
- * Replies are collected by the ISR hook (ProbeState == 1). The device
- * is disabled during probing so no motion packets interleave. Any
- * failure still re-enables the device with F4 below.
+ *   E7 E7 E7 E9 -> 3 (E7 signature), EC EC EC E9 -> 3 (firmware id;
+ *   leaves the pad in command mode), then either register init (v3
+ *   gestures) or EA (exit command mode), F3 64 (rate, init path only),
+ *   F4 (enable, always).
+ * Replies are collected by the ISR hook (CmdState == 1). The device is
+ * disabled during bring-up so no motion packets interleave.
  */
-
 static VOID
-Dll0508Filter_ProbeDpcRoutine(
+Dll0508Filter_CmdDpcRoutine(
     _In_ PKDPC Dpc,
     _In_opt_ PVOID DeferredContext,
     _In_opt_ PVOID SystemArgument1,
@@ -578,7 +1015,7 @@ Dll0508Filter_ProbeDpcRoutine(
     UNREFERENCED_PARAMETER(SystemArgument1);
     UNREFERENCED_PARAMETER(SystemArgument2);
     if (ctx != NULL) {
-        (void)KeSetEvent(&ctx->ProbeEvent, IO_NO_INCREMENT, FALSE);
+        (void)KeSetEvent(&ctx->CmdEvent, IO_NO_INCREMENT, FALSE);
     }
 }
 
@@ -607,157 +1044,209 @@ Dll0508Filter_SendByteSync(
         NULL);
 }
 
+/* Send bytes with no expected data reply; ACK/RESEND bytes arriving
+ * during the transaction (and a short settle after) are swallowed by
+ * the ISR hook. */
 static BOOLEAN
-Dll0508Filter_ProbeEntry(
+Dll0508Filter_SendNoReply(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
-    _In_reads_(CommandCount) const UCHAR *Commands,
-    _In_ ULONG CommandCount,
-    _In_ LONG ExpectedReplies,
-    _Out_ UCHAR Replies[3]
+    _In_reads_(Count) const UCHAR *Commands,
+    _In_ ULONG Count
+    )
+{
+    ULONG i;
+
+    KeClearEvent(&Ctx->CmdEvent);
+    InterlockedExchange(&Ctx->CmdReceived, 0);
+    Ctx->CmdExpected = 0;
+    InterlockedExchange(&Ctx->CmdState, 1);
+    for (i = 0; i < Count; i++) {
+        NTSTATUS status = Dll0508Filter_SendByteSync(Ctx, Commands[i]);
+        if (!NT_SUCCESS(status)) {
+            InterlockedExchange(&Ctx->CmdState, 0);
+            DLL0508_DBG(("Dll0508Filter: send %02x failed 0x%x\n",
+                         Commands[i], status));
+            return FALSE;
+        }
+    }
+    /* Let trailing ACK bytes land in the ISR hook before clearing. */
+    Dll0508Filter_DelayMs(3);
+    InterlockedExchange(&Ctx->CmdState, 0);
+    return TRUE;
+}
+
+/* Send bytes and collect ExpectedReplies data bytes (ACK/RESEND are
+ * filtered by the ISR hook). */
+static BOOLEAN
+Dll0508Filter_SendWithReplies(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_reads_(Count) const UCHAR *Commands,
+    _In_ ULONG Count,
+    _In_ ULONG ExpectedReplies,
+    _Out_writes_(ReplyCapacity) UCHAR *Replies,
+    _In_ ULONG ReplyCapacity
     )
 {
     LARGE_INTEGER timeout;
     NTSTATUS status;
     ULONG i;
+    ULONG copyCount;
 
-    KeClearEvent(&Ctx->ProbeEvent);
-    InterlockedExchange(&Ctx->ProbeReceived, 0);
-    Ctx->ProbeExpected = ExpectedReplies;
-    InterlockedExchange(&Ctx->ProbeState, 1);
+    KeClearEvent(&Ctx->CmdEvent);
+    InterlockedExchange(&Ctx->CmdReceived, 0);
+    Ctx->CmdExpected = (LONG)ExpectedReplies;
+    InterlockedExchange(&Ctx->CmdState, 1);
 
-    for (i = 0; i < CommandCount; i++) {
+    for (i = 0; i < Count; i++) {
         status = Dll0508Filter_SendByteSync(Ctx, Commands[i]);
         if (!NT_SUCCESS(status)) {
-            InterlockedExchange(&Ctx->ProbeState, 0);
-            DLL0508_DBG(("Dll0508Filter: probe send %02x failed 0x%x\n",
+            InterlockedExchange(&Ctx->CmdState, 0);
+            DLL0508_DBG(("Dll0508Filter: send %02x failed 0x%x\n",
                          Commands[i], status));
             return FALSE;
         }
     }
-    if (ExpectedReplies <= 0) {
-        InterlockedExchange(&Ctx->ProbeState, 0);
+    if (ExpectedReplies == 0) {
+        InterlockedExchange(&Ctx->CmdState, 0);
         return TRUE;
     }
     timeout.QuadPart = -500LL * 10000; /* 500 ms */
-    status = KeWaitForSingleObject(&Ctx->ProbeEvent,
+    status = KeWaitForSingleObject(&Ctx->CmdEvent,
                                    Executive,
                                    KernelMode,
                                    FALSE,
                                    &timeout);
-    InterlockedExchange(&Ctx->ProbeState, 0);
-    if (!NT_SUCCESS(status) || Ctx->ProbeReceived < ExpectedReplies) {
+    InterlockedExchange(&Ctx->CmdState, 0);
+    if (!NT_SUCCESS(status) ||
+        Ctx->CmdReceived < (LONG)ExpectedReplies) {
         return FALSE;
     }
-    RtlCopyMemory(Replies, Ctx->ProbeReply, 3);
+    copyCount = ExpectedReplies;
+    if (copyCount > ReplyCapacity) {
+        copyCount = ReplyCapacity;
+    }
+    RtlCopyMemory(Replies, Ctx->CmdReply, copyCount);
     return TRUE;
 }
 
-static VOID
-Dll0508Filter_CopyWide(
-    _Out_ PWCHAR Destination,
-    _In_ ULONG DestinationChars,
-    _In_ PCWSTR Source
+/*
+ * ALPS v3 command-mode nibble encoding (kernel alps_v3_nibble_commands;
+ * commands are PS/2 bytes: SETPOLL F0, RESET_DIS F6, SETSCALE21 E7,
+ * SETRATE F3 <rate>, GETINFO F2, SETRES E8 <res>, SETSCALE11 E6).
+ */
+static ULONG
+Dll0508Filter_AppendNibble(
+    _Out_writes_(2) UCHAR *Sequence,
+    _In_ ULONG Count,
+    _In_ ULONG Nibble
     )
 {
-    ULONG i = 0;
-
-    if (DestinationChars == 0) {
-        return;
+    switch (Nibble & 0xF) {
+    case 0x0: Sequence[Count++] = 0xF0; break;
+    case 0x1: Sequence[Count++] = 0xF6; break;
+    case 0x2: Sequence[Count++] = 0xE7; break;
+    case 0x3: Sequence[Count++] = 0xF3; Sequence[Count++] = 0x0A; break;
+    case 0x4: Sequence[Count++] = 0xF3; Sequence[Count++] = 0x14; break;
+    case 0x5: Sequence[Count++] = 0xF3; Sequence[Count++] = 0x28; break;
+    case 0x6: Sequence[Count++] = 0xF3; Sequence[Count++] = 0x3C; break;
+    case 0x7: Sequence[Count++] = 0xF3; Sequence[Count++] = 0x50; break;
+    case 0x8: Sequence[Count++] = 0xF3; Sequence[Count++] = 0x64; break;
+    case 0x9: Sequence[Count++] = 0xF3; Sequence[Count++] = 0xC8; break;
+    case 0xA: Sequence[Count++] = 0xF2; break;
+    case 0xB: Sequence[Count++] = 0xE8; Sequence[Count++] = 0x00; break;
+    case 0xC: Sequence[Count++] = 0xE8; Sequence[Count++] = 0x01; break;
+    case 0xD: Sequence[Count++] = 0xE8; Sequence[Count++] = 0x02; break;
+    case 0xE: Sequence[Count++] = 0xE8; Sequence[Count++] = 0x03; break;
+    default:  Sequence[Count++] = 0xE6; break; /* 0xF */
     }
-    while (Source[i] != L'\0' && i + 1 < DestinationChars) {
-        Destination[i] = Source[i];
-        i++;
-    }
-    Destination[i] = L'\0';
+    return Count;
 }
 
-static VOID
-Dll0508Filter_Hex3(
-    _In_ const UCHAR Bytes[3],
-    _Out_ PWCHAR Text,
-    _In_ ULONG TextChars
+/* EC + 4 address nibbles (bits 12..0), then caller appends payload. */
+static ULONG
+Dll0508Filter_AppendSetAddr(
+    _Out_writes_(9) UCHAR *Sequence,
+    _In_ ULONG Addr
     )
 {
-    static const WCHAR hexDigits[] = L"0123456789abcdef";
-    ULONG i;
+    ULONG count = 0;
+    LONG shift;
 
-    if (TextChars < 7) {
-        if (TextChars > 0) {
-            Text[0] = L'\0';
-        }
-        return;
+    Sequence[count++] = 0xEC; /* addr_command for v3 (RESET_WRAP) */
+    for (shift = 12; shift >= 0; shift -= 4) {
+        count = Dll0508Filter_AppendNibble(Sequence, count,
+                                           (Addr >> shift) & 0xF);
     }
-    for (i = 0; i < 3; i++) {
-        Text[i * 2] = hexDigits[(Bytes[i] >> 4) & 0xF];
-        Text[i * 2 + 1] = hexDigits[Bytes[i] & 0xF];
-    }
-    Text[6] = L'\0';
+    return count;
 }
 
-static NTSTATUS
-Dll0508Filter_ProbeWriteValue(
+/* Read one command-mode register; verifies the echoed address. */
+static BOOLEAN
+Dll0508Filter_RegRead(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
-    _In_ PCWSTR ValueName,
-    _In_ PCWSTR ValueData
+    _In_ ULONG Addr,
+    _Out_ UCHAR *Value
     )
 {
-    /*
-     * Diagnostics live in the driver's own service Parameters key
-     * (HKLM\SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters).
-     * This deliberately avoids the device instance-ID/PDO path the
-     * pre-fix probe used: no DeviceInit access after create, no
-     * IoGetDevicePropertyData, no hand-built Enum path. Best-effort:
-     * failures only affect diagnostics, never probe control flow.
-     */
-    WDFKEY key = NULL;
-    UNICODE_STRING name;
-    NTSTATUS status;
-    ULONG lengthChars = 0;
+    UCHAR sequence[12];
+    UCHAR reply[3];
+    ULONG count;
 
-    status = WdfDriverOpenParametersRegistryKey(
-        WdfDeviceGetDriver(Ctx->DeviceHandle),
-        KEY_SET_VALUE,
-        WDF_NO_OBJECT_ATTRIBUTES,
-        &key);
-    if (!NT_SUCCESS(status)) {
-        return status;
+    count = Dll0508Filter_AppendSetAddr(sequence, Addr);
+    sequence[count++] = 0xE9; /* GETINFO */
+    if (!Dll0508Filter_SendWithReplies(Ctx, sequence, count,
+                                       3, reply, sizeof(reply))) {
+        return FALSE;
     }
-    RtlInitUnicodeString(&name, ValueName);
-    while (ValueData[lengthChars] != L'\0') {
-        lengthChars++;
+    if (reply[0] != (UCHAR)((Addr >> 8) & 0xFF) ||
+        reply[1] != (UCHAR)(Addr & 0xFF)) {
+        DLL0508_DBG(("Dll0508Filter: reg %03x echo %02x %02x\n",
+                     Addr, reply[0], reply[1]));
+        return FALSE;
     }
-    status = ZwSetValueKey(WdfRegistryWdmGetHandle(key),
-                           &name,
-                           0,
-                           REG_SZ,
-                           (PVOID)ValueData,
-                           (lengthChars + 1) * sizeof(WCHAR));
-    WdfRegistryClose(key);
-    return status;
+    *Value = reply[2];
+    return TRUE;
 }
 
-static VOID
-Dll0508Filter_ProbeStage(
+static BOOLEAN
+Dll0508Filter_RegWrite(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
-    _In_ PCWSTR Stage,
-    _In_ NTSTATUS Status
+    _In_ ULONG Addr,
+    _In_ UCHAR Value
     )
 {
-    WCHAR statusText[16];
+    UCHAR sequence[16];
+    ULONG count;
 
-    Dll0508Filter_CopyWide(statusText, ARRAYSIZE(statusText), L"00000000");
-    {
-        static const WCHAR hexDigits[] = L"0123456789abcdef";
-        ULONG value = (ULONG)Status;
-        int i;
-        for (i = 7; i >= 0; i--) {
-            statusText[7 - i] = hexDigits[(value >> (i * 4)) & 0xF];
-            /* note: fills from most-significant nibble */
-        }
-        statusText[8] = L'\0';
+    count = Dll0508Filter_AppendSetAddr(sequence, Addr);
+    count = Dll0508Filter_AppendNibble(sequence, count, (Value >> 4) & 0xF);
+    count = Dll0508Filter_AppendNibble(sequence, count, Value & 0xF);
+    return Dll0508Filter_SendNoReply(Ctx, sequence, count);
+}
+
+/* EC EC EC E9: enter command mode, validate firmware id. */
+static BOOLEAN
+Dll0508Filter_EnterCommandMode(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _Out_ UCHAR FirmwareId[3]
+    )
+{
+    static const UCHAR seq[] = { 0xEC, 0xEC, 0xEC, 0xE9 };
+
+    if (!Dll0508Filter_SendWithReplies(Ctx, seq, ARRAYSIZE(seq),
+                                       3, FirmwareId, 3)) {
+        return FALSE;
     }
-    (void)Dll0508Filter_ProbeWriteValue(Ctx, L"Dll0508ProbeStage", Stage);
-    (void)Dll0508Filter_ProbeWriteValue(Ctx, L"Dll0508ProbeStatus", statusText);
+    return alps_v3_is_valid_firmware_id(FirmwareId) ? TRUE : FALSE;
+}
+
+static BOOLEAN
+Dll0508Filter_SendEnumCmd(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ UCHAR Command
+    )
+{
+    return Dll0508Filter_SendNoReply(Ctx, &Command, 1) ? TRUE : FALSE;
 }
 
 VOID
@@ -769,97 +1258,311 @@ Dll0508Filter_EvtProbeWorkItem(
     static const UCHAR e7Probe[] = { 0xE7, 0xE7, 0xE7, 0xE9 };
     static const UCHAR ecProbe[] = { 0xEC, 0xEC, 0xEC, 0xE9 };
     PDLL0508_FILTER_CONTEXT ctx = ProbeGetData(WorkItem)->Ctx;
-    WCHAR classText[16];
-    WCHAR hexText[8];
+    BOOLEAN arm = FALSE;
     BOOLEAN anyOk = FALSE;
+    BOOLEAN inCmdMode = FALSE;
+    BOOLEAN needIdent;
     alps_proto_t proto;
+#if DLL0508_ENABLE_TRANSFORM
+    BOOLEAN enableTransform = FALSE;
+    BOOLEAN statusArmed = FALSE;
+    BOOLEAN regAttempted = FALSE;
+    ULONG transformStatus = DLL0508_STATUS_IDLE;
+    ULONG scrollStep = DLL0508_DEFAULT_SCROLL_STEP;
+    ULONG scrollFlags = 0;
+#endif
 
-    DLL0508_DBG(("Dll0508Filter: probe start\n"));
+    DLL0508_DBG(("Dll0508Filter: bring-up start\n"));
     Dll0508Filter_ProbeStage(ctx, L"workitem-enter", STATUS_SUCCESS);
     /* Let i8042prt finish its own reset/enable sequencing first. */
-    {
-        LARGE_INTEGER settleDelay;
-        settleDelay.QuadPart = -100LL * 10000; /* 100 ms */
-        (void)KeDelayExecutionThread(KernelMode, FALSE, &settleDelay);
+    Dll0508Filter_DelayMs(100);
+#if DLL0508_ENABLE_TRANSFORM
+    if (ctx->StopInit) {
+        return;
     }
+#endif
+
+#if DLL0508_ENABLE_PROBE
+    /* One-shot arm: read + clear + flush BEFORE any command below. */
+    arm = Dll0508Filter_ReadAndClearProbeArm(
+        WdfDeviceGetDriver(ctx->DeviceHandle));
+#endif
+
+#if DLL0508_ENABLE_TRANSFORM
     {
-        NTSTATUS f5Status = Dll0508Filter_SendByteSync(ctx, 0xF5);
-        Dll0508Filter_ProbeStage(ctx, L"after-f5", f5Status);
-        if (NT_SUCCESS(f5Status)) {
-            ctx->ProbeE6Ok = Dll0508Filter_ProbeEntry(ctx,
-                                                      e6Probe,
-                                                      ARRAYSIZE(e6Probe),
-                                                      3,
-                                                      ctx->ProbeE6);
-            Dll0508Filter_ProbeStage(ctx, L"after-e6",
-                                     ctx->ProbeE6Ok ? STATUS_SUCCESS
-                                                    : STATUS_UNSUCCESSFUL);
-            ctx->ProbeE7Ok = Dll0508Filter_ProbeEntry(ctx,
-                                                      e7Probe,
-                                                      ARRAYSIZE(e7Probe),
-                                                      3,
-                                                      ctx->ProbeE7);
-            Dll0508Filter_ProbeStage(ctx, L"after-e7",
-                                     ctx->ProbeE7Ok ? STATUS_SUCCESS
-                                                    : STATUS_UNSUCCESSFUL);
-            ctx->ProbeECOk = Dll0508Filter_ProbeEntry(ctx,
-                                                      ecProbe,
-                                                      ARRAYSIZE(ecProbe),
-                                                      3,
-                                                      ctx->ProbeEC);
-            Dll0508Filter_ProbeStage(ctx, L"after-ec",
-                                     ctx->ProbeECOk ? STATUS_SUCCESS
-                                                    : STATUS_UNSUCCESSFUL);
-            (void)Dll0508Filter_SendByteSync(ctx, 0xEA);
-            anyOk = ctx->ProbeE6Ok || ctx->ProbeE7Ok || ctx->ProbeECOk;
+        ULONG enableValue = 0;
+        (void)Dll0508Filter_ReadULongValue(ctx,
+                                           DLL0508_ENABLE_TRANSFORM_VALUE,
+                                           0, &enableValue);
+        enableTransform = (enableValue != 0) ? TRUE : FALSE;
+    }
+    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_TRANSFORM_STATUS_VALUE,
+                                       DLL0508_STATUS_IDLE,
+                                       &transformStatus);
+    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_SCROLL_STEP_VALUE,
+                                       DLL0508_DEFAULT_SCROLL_STEP,
+                                       &scrollStep);
+    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_SCROLL_FLAGS_VALUE,
+                                       0, &scrollFlags);
+    if (scrollStep < 5) {
+        scrollStep = 5;
+    }
+    if (scrollStep > 500) {
+        scrollStep = 500;
+    }
+    ctx->ScrollStep = scrollStep;
+    ctx->ScrollFlags = scrollFlags;
+
+    if (enableTransform && transformStatus != DLL0508_STATUS_IDLE) {
+        /* Previous attempt bugchecked (or never cleaned up): refuse to
+         * touch the pad until a human resets TransformStatus to 0. */
+        Dll0508Filter_ProbeStage(ctx, L"braked-transform-status",
+                                 STATUS_UNSUCCESSFUL);
+        (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508TransformState",
+                                            L"braked");
+        return;
+    }
+    if (!arm && !enableTransform) {
+        Dll0508Filter_ProbeStage(ctx, L"idle-no-arm", STATUS_SUCCESS);
+        return;
+    }
+    if (enableTransform) {
+        /* Brake first: visible to the next boot even if we bugcheck
+         * during register init below. */
+        NTSTATUS st = Dll0508Filter_WriteULongValue(
+            ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_ATTEMPT);
+        if (!NT_SUCCESS(st)) {
+            /* Fail closed: without the brake persisted, a bugcheck
+             * during register init would retry on every boot. */
+            Dll0508Filter_ProbeStage(ctx, L"status-write-failed", st);
+            (void)Dll0508Filter_ProbeWriteValue(ctx,
+                                                L"Dll0508TransformState",
+                                                L"status-write-failed");
+            return;
+        }
+        statusArmed = TRUE;
+    }
+#else
+    if (!arm) {
+        Dll0508Filter_ProbeStage(ctx, L"idle-no-arm", STATUS_SUCCESS);
+        return;
+    }
+#endif
+
+    /* Disable data reporting while we talk to the pad. */
+    {
+        BOOLEAN f5Ok = Dll0508Filter_SendEnumCmd(ctx, 0xF5);
+
+        Dll0508Filter_ProbeStage(ctx, L"after-f5",
+                                 f5Ok ? STATUS_SUCCESS
+                                      : STATUS_UNSUCCESSFUL);
+        if (!f5Ok) {
+            (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
+#if DLL0508_ENABLE_TRANSFORM
+            if (statusArmed) {
+                (void)Dll0508Filter_WriteULongValue(
+                    ctx, DLL0508_TRANSFORM_STATUS_VALUE,
+                    DLL0508_STATUS_IDLE);
+            }
+            (void)Dll0508Filter_ProbeWriteValue(ctx,
+                                                L"Dll0508TransformState",
+                                                L"f5-failed");
+#endif
+            return;
         }
     }
-    Dll0508Filter_ProbeStage(ctx, L"before-f4", STATUS_SUCCESS);
-    /* Always re-enable the device, even if probing failed midway. */
-    (void)Dll0508Filter_SendByteSync(ctx, 0xF4);
 
-    proto = alps_classify(ctx->ProbeE7Ok ? ctx->ProbeE7 : NULL,
-                          ctx->ProbeECOk ? ctx->ProbeEC : NULL);
-    ctx->Proto = proto;
-    InterlockedExchange(&ctx->ProbeState, anyOk ? 2 : 3);
-    Dll0508Filter_ProbeStage(ctx, L"done", STATUS_SUCCESS);
+    needIdent = (arm || ctx->Proto == ALPS_PROTO_UNKNOWN) ? TRUE : FALSE;
+    if (needIdent) {
+        WCHAR classText[16];
+        WCHAR hexText[8];
 
-    DLL0508_DBG(("Dll0508Filter: probe E6ok=%d %02x %02x %02x | "
-                 "E7ok=%d %02x %02x %02x | ECok=%d %02x %02x %02x | proto=%d\n",
-                 ctx->ProbeE6Ok,
-                 ctx->ProbeE6[0], ctx->ProbeE6[1], ctx->ProbeE6[2],
-                 ctx->ProbeE7Ok,
-                 ctx->ProbeE7[0], ctx->ProbeE7[1], ctx->ProbeE7[2],
-                 ctx->ProbeECOk,
-                 ctx->ProbeEC[0], ctx->ProbeEC[1], ctx->ProbeEC[2],
-                 (int)proto));
+        ctx->ProbeE6Ok = Dll0508Filter_SendWithReplies(
+            ctx, e6Probe, ARRAYSIZE(e6Probe), 3, ctx->ProbeE6, 3);
+        Dll0508Filter_ProbeStage(ctx, L"after-e6",
+                                 ctx->ProbeE6Ok ? STATUS_SUCCESS
+                                                : STATUS_UNSUCCESSFUL);
+        ctx->ProbeE7Ok = Dll0508Filter_SendWithReplies(
+            ctx, e7Probe, ARRAYSIZE(e7Probe), 3, ctx->ProbeE7, 3);
+        Dll0508Filter_ProbeStage(ctx, L"after-e7",
+                                 ctx->ProbeE7Ok ? STATUS_SUCCESS
+                                                : STATUS_UNSUCCESSFUL);
+        ctx->ProbeECOk = Dll0508Filter_SendWithReplies(
+            ctx, ecProbe, ARRAYSIZE(ecProbe), 3, ctx->ProbeEC, 3);
+        inCmdMode = ctx->ProbeECOk;
+        Dll0508Filter_ProbeStage(ctx, L"after-ec",
+                                 ctx->ProbeECOk ? STATUS_SUCCESS
+                                                : STATUS_UNSUCCESSFUL);
+        anyOk = (ctx->ProbeE6Ok || ctx->ProbeE7Ok || ctx->ProbeECOk)
+            ? TRUE : FALSE;
+        proto = alps_classify(ctx->ProbeE7Ok ? ctx->ProbeE7 : NULL,
+                              ctx->ProbeECOk ? ctx->ProbeEC : NULL);
+        ctx->Proto = proto;
 
-    switch (proto) {
-    case ALPS_PROTO_V1: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v1"); break;
-    case ALPS_PROTO_V2: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v2"); break;
-    case ALPS_PROTO_V2_INTERLEAVED: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v2-interleaved"); break;
-    case ALPS_PROTO_V3: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v3"); break;
-    case ALPS_PROTO_V4: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v4"); break;
-    case ALPS_PROTO_V5: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v5"); break;
-    case ALPS_PROTO_V7: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v7"); break;
-    case ALPS_PROTO_V8: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v8"); break;
-    default: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"unknown"); break;
+        DLL0508_DBG(("Dll0508Filter: probe E6ok=%d %02x %02x %02x | "
+                     "E7ok=%d %02x %02x %02x | ECok=%d %02x %02x %02x | "
+                     "proto=%d\n",
+                     ctx->ProbeE6Ok,
+                     ctx->ProbeE6[0], ctx->ProbeE6[1], ctx->ProbeE6[2],
+                     ctx->ProbeE7Ok,
+                     ctx->ProbeE7[0], ctx->ProbeE7[1], ctx->ProbeE7[2],
+                     ctx->ProbeECOk,
+                     ctx->ProbeEC[0], ctx->ProbeEC[1], ctx->ProbeEC[2],
+                     (int)proto));
+
+        switch (proto) {
+        case ALPS_PROTO_V1: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v1"); break;
+        case ALPS_PROTO_V2: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v2"); break;
+        case ALPS_PROTO_V2_INTERLEAVED: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v2-interleaved"); break;
+        case ALPS_PROTO_V3: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v3"); break;
+        case ALPS_PROTO_V4: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v4"); break;
+        case ALPS_PROTO_V5: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v5"); break;
+        case ALPS_PROTO_V7: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v7"); break;
+        case ALPS_PROTO_V8: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"v8"); break;
+        default: Dll0508Filter_CopyWide(classText, ARRAYSIZE(classText), L"unknown"); break;
+        }
+
+        Dll0508Filter_Hex3(ctx->ProbeE6, hexText, ARRAYSIZE(hexText));
+        (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeE6", hexText);
+        Dll0508Filter_Hex3(ctx->ProbeE7, hexText, ARRAYSIZE(hexText));
+        (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeE7", hexText);
+        Dll0508Filter_Hex3(ctx->ProbeEC, hexText, ARRAYSIZE(hexText));
+        (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeEC", hexText);
+        (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeClass",
+                                            classText);
+        (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeResult",
+                                            anyOk ? L"ok" : L"no-reply");
+        (void)Dll0508Filter_ProbeWriteValue(
+            ctx, L"Dll0508ProbeE6Valid",
+            (ctx->ProbeE6Ok && alps_is_alps_e6(ctx->ProbeE6)) ? L"1" : L"0");
+    } else {
+        /* Resume re-init with a known protocol: just re-enter command
+         * mode and validate the firmware id. */
+        inCmdMode = Dll0508Filter_EnterCommandMode(ctx, ctx->ProbeEC);
+        ctx->ProbeECOk = inCmdMode;
+        proto = ctx->Proto;
     }
 
-    /* Best-effort registry record (readable without a debugger). */
-    Dll0508Filter_Hex3(ctx->ProbeE6, hexText, ARRAYSIZE(hexText));
-    (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeE6", hexText);
-    Dll0508Filter_Hex3(ctx->ProbeE7, hexText, ARRAYSIZE(hexText));
-    (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeE7", hexText);
-    Dll0508Filter_Hex3(ctx->ProbeEC, hexText, ARRAYSIZE(hexText));
-    (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeEC", hexText);
-    (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508ProbeClass", classText);
-    (void)Dll0508Filter_ProbeWriteValue(ctx,
-                                        L"Dll0508ProbeResult",
-                                        anyOk ? L"ok" : L"no-reply");
-    (void)Dll0508Filter_ProbeWriteValue(ctx,
-                                        L"Dll0508ProbeE6Valid",
-                                        (ctx->ProbeE6Ok &&
-                                         alps_is_alps_e6(ctx->ProbeE6)) ? L"1" : L"0");
+#if DLL0508_ENABLE_TRANSFORM
+    if (enableTransform &&
+        ctx->Proto == ALPS_PROTO_V3 &&
+        ctx->ProbeECOk &&
+        alps_v3_is_valid_firmware_id(ctx->ProbeEC)) {
+        BOOLEAN initOk = TRUE;
+        UCHAR regVal = 0;
+
+        if (!inCmdMode) {
+            inCmdMode = Dll0508Filter_EnterCommandMode(ctx, ctx->ProbeEC);
+            ctx->ProbeECOk = inCmdMode;
+        }
+        if (!inCmdMode || ctx->StopInit) {
+            initOk = FALSE;
+        } else {
+            regAttempted = TRUE;
+            /* Linux alps_hw_init_v3 / alps_absolute_mode_v3 sequence.
+             * Each read verifies the pad answered at the right
+             * register address before we write it. */
+            initOk = Dll0508Filter_RegRead(ctx, 0x0004, &regVal) &&
+                     Dll0508Filter_RegWrite(ctx, 0x0004,
+                                            (UCHAR)(regVal | 0x06)) &&
+                     Dll0508Filter_RegRead(ctx, 0x0006, &regVal) &&
+                     Dll0508Filter_RegWrite(ctx, 0x0006,
+                                            (UCHAR)(regVal | 0x01)) &&
+                     Dll0508Filter_RegRead(ctx, 0x0007, &regVal) &&
+                     Dll0508Filter_RegWrite(ctx, 0x0007,
+                                            (UCHAR)(regVal | 0x01)) &&
+                     Dll0508Filter_RegRead(ctx, 0x0144, &regVal) &&
+                     Dll0508Filter_RegWrite(ctx, 0x0144, 0x04) &&
+                     Dll0508Filter_RegRead(ctx, 0x0159, &regVal) &&
+                     Dll0508Filter_RegWrite(ctx, 0x0159, 0x03) &&
+                     Dll0508Filter_RegRead(ctx, 0x0163, &regVal) &&
+                     Dll0508Filter_RegWrite(ctx, 0x0163, 0x03) &&
+                     Dll0508Filter_RegRead(ctx, 0x0162, &regVal) &&
+                     Dll0508Filter_RegWrite(ctx, 0x0162, 0x04);
+            Dll0508Filter_ProbeStage(ctx, L"after-v3-regs",
+                                     initOk ? STATUS_SUCCESS
+                                            : STATUS_UNSUCCESSFUL);
+            if (initOk) {
+                static const UCHAR rateCmd[] = { 0xF3 };
+                static const UCHAR rateVal[] = { 0x64 };
+
+                initOk = Dll0508Filter_SendEnumCmd(ctx, 0xEA) &&
+                         Dll0508Filter_SendNoReply(ctx, rateCmd,
+                                                   ARRAYSIZE(rateCmd)) &&
+                         Dll0508Filter_SendNoReply(ctx, rateVal,
+                                                   ARRAYSIZE(rateVal)) &&
+                         Dll0508Filter_SendEnumCmd(ctx, 0xF4);
+                if (initOk) {
+                    inCmdMode = FALSE;
+                }
+            }
+        }
+
+        if (initOk) {
+            ctx->PacketLen = 0;
+            ctx->PrevX = 0;
+            ctx->PrevY = 0;
+            ctx->PrevButtons = 0;
+            ctx->PositionValid = FALSE;
+            ctx->MultiPending = FALSE;
+            ctx->FingerCount = 0;
+            ctx->ScrollActive = FALSE;
+            ctx->ScrollAccumX = 0;
+            ctx->ScrollAccumY = 0;
+            InterlockedExchange(&ctx->ValidPackets, 0);
+            InterlockedExchange(&ctx->SyncErrors, 0);
+            InterlockedExchange(&ctx->WheelEvents, 0);
+            InterlockedExchange(&ctx->TransformActive, 1);
+            (void)Dll0508Filter_WriteULongValue(
+                ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_ACTIVE);
+            Dll0508Filter_ProbeStage(ctx, L"transform-active",
+                                     STATUS_SUCCESS);
+            (void)Dll0508Filter_ProbeWriteValue(ctx,
+                                                L"Dll0508TransformState",
+                                                L"active");
+            return;
+        }
+
+        /* Failure: get out of command mode and back to stock stream
+         * mode. TransformStatus stays 1 (brake) if register writes
+         * were attempted - the pad may be in absolute mode already. */
+        Dll0508Filter_ProbeStage(ctx, L"v3-init-failed",
+                                 STATUS_UNSUCCESSFUL);
+        if (inCmdMode) {
+            (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
+        }
+        (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
+        if (statusArmed && !regAttempted) {
+            (void)Dll0508Filter_WriteULongValue(
+                ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_IDLE);
+        }
+        (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508TransformState",
+                                            L"failed");
+        return;
+    }
+#endif /* DLL0508_ENABLE_TRANSFORM */
+
+    /* Not initializing: exit command mode if probing entered it, and
+     * always re-enable the device (stock PS/2 stream mode). */
+    Dll0508Filter_ProbeStage(ctx, L"before-f4", STATUS_SUCCESS);
+    if (inCmdMode) {
+        (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
+    }
+    (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
+
+#if DLL0508_ENABLE_TRANSFORM
+    if (statusArmed && !regAttempted) {
+        /* Identification never reached register writes and the pad is
+         * back in stock mode: a retry next boot is safe. */
+        (void)Dll0508Filter_WriteULongValue(ctx,
+                                            DLL0508_TRANSFORM_STATUS_VALUE,
+                                            DLL0508_STATUS_IDLE);
+    }
+    (void)Dll0508Filter_ProbeWriteValue(
+        ctx, L"Dll0508TransformState",
+        enableTransform ? L"skipped-not-v3" : L"probe-only");
+#endif
+    InterlockedExchange(&ctx->ProbeState, anyOk ? 2 : 3);
+    Dll0508Filter_ProbeStage(ctx, L"done", STATUS_SUCCESS);
 }
-#endif /* DLL0508_ENABLE_PROBE */
+#endif /* DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM */

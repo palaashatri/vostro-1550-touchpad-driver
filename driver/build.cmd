@@ -1,11 +1,17 @@
 @echo off
 setlocal enabledelayedexpansion
 
-rem Optional arguments / environment switches:
+rem Optional arguments / environment switches (one or two args):
 rem   probe      -> /DDLL0508_ENABLE_PROBE=1   (one-shot identification probe)
-rem   transform  -> /DDLL0508_ENABLE_TRANSFORM=1 (compile-only until Phase 2b)
+rem   transform  -> probe + /DDLL0508_ENABLE_TRANSFORM=1 (v3 gestures;
+rem                   transform reuses the probe workset, so it implies probe)
+rem   combined   -> same as transform
 if /i "%~1"=="probe" set "DLL0508_PROBE=1"
-if /i "%~1"=="transform" set "DLL0508_TRANSFORM=1"
+if /i "%~1"=="transform" (set "DLL0508_PROBE=1" & set "DLL0508_TRANSFORM=1")
+if /i "%~1"=="combined" (set "DLL0508_PROBE=1" & set "DLL0508_TRANSFORM=1")
+if /i "%~2"=="probe" set "DLL0508_PROBE=1"
+if /i "%~2"=="transform" (set "DLL0508_PROBE=1" & set "DLL0508_TRANSFORM=1")
+if /i "%~2"=="combined" (set "DLL0508_PROBE=1" & set "DLL0508_TRANSFORM=1")
 
 rem Locate any VS2022 edition (BuildTools, Enterprise, Professional, Community).
 set "VSPATH="
@@ -40,14 +46,14 @@ set "ROOT=%~dp0.."
 set "OUT=%ROOT%\tools\build-check"
 set "EXTRA="
 if "%DLL0508_PROBE%%DLL0508_TRANSFORM%"=="11" (
-    echo probe and transform are separate safety builds; pass one at a time
-    exit /b 13
+    set "EXTRA=!EXTRA! /DDLL0508_ENABLE_PROBE=1 /DDLL0508_ENABLE_TRANSFORM=1"
+    set "OUT=%ROOT%\tools\build-check\pkg-combined-build"
 )
-if "%DLL0508_PROBE%"=="1" (
+if "%DLL0508_PROBE%"=="1" if not "%DLL0508_TRANSFORM%"=="1" (
     set "EXTRA=!EXTRA! /DDLL0508_ENABLE_PROBE=1"
     set "OUT=%ROOT%\tools\build-check\pkg-probe-build"
 )
-if "%DLL0508_TRANSFORM%"=="1" (
+if "%DLL0508_TRANSFORM%"=="1" if not "%DLL0508_PROBE%"=="1" (
     set "EXTRA=!EXTRA! /DDLL0508_ENABLE_TRANSFORM=1"
     set "OUT=%ROOT%\tools\build-check\pkg-transform-build"
 )

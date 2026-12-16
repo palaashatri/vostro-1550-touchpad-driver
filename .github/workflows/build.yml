@@ -16,9 +16,10 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
-      # Compile-only transform build (separate output directory; the
-      # shipped observe-only and probe binaries are built after it).
-      - name: Build transform driver (compile-only)
+      # Combined probe+transform build (v3 gestures; separate output
+      # directory). The observe-only and probe-only binaries are built
+      # after it.
+      - name: Build combined probe+transform driver (v3 gestures)
         shell: cmd
         run: driver\build.cmd transform
 
@@ -51,7 +52,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed: $LASTEXITCODE" }
           Get-ChildItem $pkg | Format-Table Name, Length
 
-      - name: Decoder unit tests (41 checks)
+      - name: Stage combined package with catalog (Inf2Cat)
+        shell: pwsh
+        run: |
+          $pkg = Join-Path $PWD 'tools\build-check\pkg-combined-test'
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item 'driver\inf\Dll0508Filter.inf' $pkg -Force
+          Copy-Item 'tools\build-check\pkg-combined-build\pkg\Dll0508Filter.sys' $pkg -Force
+          $inf2cat = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter inf2cat.exe -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $inf2cat) { throw 'Inf2Cat not found' }
+          Write-Host "Inf2Cat: $inf2cat"
+          & $inf2cat "/driver:$pkg" /os:10_X64
+          if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed: $LASTEXITCODE" }
+          Get-ChildItem $pkg | Format-Table Name, Length
+
+      - name: Decoder unit tests
         shell: cmd
         run: tests\build.cmd
 
@@ -63,4 +80,6 @@ jobs:
             tools/build-check/pkg/Dll0508Filter.sys
             tools/build-check/pkg-probe-build/pkg/Dll0508Filter.sys
             tools/build-check/pkg-probe-test/*
+            tools/build-check/pkg-combined-build/pkg/Dll0508Filter.sys
+            tools/build-check/pkg-combined-test/*
           if-no-files-found: error
