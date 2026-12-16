@@ -124,6 +124,9 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     LONG CmdExpected;          /* number of data bytes expected (0 = none) */
     UCHAR CmdReply[8];
     BOOLEAN HookSeen;          /* IOCTL_INTERNAL_I8042_HOOK_MOUSE arrived */
+    volatile LONG TotalAcks;   /* every 0xFA byte seen in the ISR hook */
+    volatile LONG BringupActive; /* 1 while a bring-up work item runs */
+    BOOLEAN AttemptThisBoot;   /* this boot already wrote Status=Attempt */
 #endif
 
 #if DLL0508_ENABLE_PROBE

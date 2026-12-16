@@ -834,6 +834,9 @@ Dll0508Filter_IsrHook(
      * they are swallowed without counting. Transactions expecting no
      * data still swallow protocol bytes (and anything else the
      * disabled pad emits) until the sender clears CmdState. */
+    if (DataByte != NULL && *DataByte == 0xFA) {
+        InterlockedIncrement(&ctx->TotalAcks);
+    }
     if (ctx->CmdState == 1 && DataByte != NULL) {
         UCHAR cmdByte = *DataByte;
 
@@ -1020,34 +1023,97 @@ Dll0508Filter_CmdDpcRoutine(
     }
 }
 
-static NTSTATUS
-Dll0508Filter_SendByteSync(
+/*
+ * Send one PS/2 byte fire-and-forget (the vendor driver does the same:
+ * write-buffer IOCTL, no wait for completion; the ISR hook owns ACK
+ * handling). A synchronous send deadlocks here: i8042prt completes
+ * the write IRP only after the device ACK arrives in its ISR, but our
+ * hook runs first and swallows the ACK byte while collecting replies,
+ * so the sender waits forever (observed live 2026-12-16: arm consumed,
+ * status=Attempt written, then silence - first F5 send never returned).
+ * The one-byte buffer is owned by a WDFMEMORY referenced by the
+ * request, so it stays valid until i8042prt consumes it.
+ */
+static BOOLEAN
+Dll0508Filter_SendByteFireForget(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
     _In_ UCHAR Command
     )
 {
-    UCHAR buffer[1] = { Command };
-    WDF_MEMORY_DESCRIPTOR descriptor;
+    WDFMEMORY memory = NULL;
+    WDFREQUEST request = NULL;
+    WDF_REQUEST_SEND_OPTIONS options;
     WDFIOTARGET target = WdfDeviceGetIoTarget(Ctx->DeviceHandle);
+    NTSTATUS status;
 
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&descriptor, buffer, sizeof(buffer));
-    /* NOT the "Others" variant: that maps to Other.Argument1, a
-     * different IRP union offset than DeviceIoControl.Type3InputBuffer
-     * which i8042prt reads. The standard internal-ioctl synchronous
-     * send sets Type3InputBuffer + InputBufferLength correctly. */
-    return WdfIoTargetSendInternalIoctlSynchronously(
+    status = WdfMemoryCreate(WDF_NO_OBJECT_ATTRIBUTES,
+                             NonPagedPool,
+                             1,
+                             1,
+                             &Command,
+                             &memory);
+    if (!NT_SUCCESS(status)) {
+        return FALSE;
+    }
+    status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES,
+                              Ctx->DeviceHandle,
+                              &request);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(memory);
+        return FALSE;
+    }
+    status = WdfIoTargetFormatRequestForInternalIoctl(
         target,
-        NULL,
+        request,
         IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER,
-        &descriptor,
-        NULL,
+        memory,
         NULL,
         NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(request);
+        WdfObjectDelete(memory);
+        return FALSE;
+    }
+    /* After a successful format the request owns the memory reference;
+     * never delete `memory` separately from here on. SEND_AND_FORGET
+     * transfers request ownership to the framework. */
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options,
+                                  WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET);
+    if (!WdfRequestSend(request, target, &options)) {
+        WdfObjectDelete(request);
+        return FALSE;
+    }
+    return TRUE;
 }
 
-/* Send bytes with no expected data reply; ACK/RESEND bytes arriving
- * during the transaction (and a short settle after) are swallowed by
- * the ISR hook. */
+/* Fire one byte, then wait (bounded) for its ACK in the ISR hook.
+ * RESEND (0xFE) is handled inside i8042prt's write queue, which owns
+ * the byte copy, so only the final ACK matters here. */
+static BOOLEAN
+Dll0508Filter_SendByteWaitAck(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ UCHAR Command
+    )
+{
+    LONG acksBefore = Ctx->TotalAcks;
+    ULONG i;
+
+    if (!Dll0508Filter_SendByteFireForget(Ctx, Command)) {
+        DLL0508_DBG(("Dll0508Filter: queue %02x failed\n", Command));
+        return FALSE;
+    }
+    for (i = 0; i < 150; i++) {
+        if (Ctx->TotalAcks != acksBefore) {
+            return TRUE;
+        }
+        Dll0508Filter_DelayMs(1);
+    }
+    DLL0508_DBG(("Dll0508Filter: ack timeout for %02x\n", Command));
+    return FALSE;
+}
+
+/* Send bytes with no expected data reply, waiting for each byte's ACK
+ * in the ISR hook. ACK/RESEND bytes are swallowed by the hook. */
 static BOOLEAN
 Dll0508Filter_SendNoReply(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
@@ -1062,16 +1128,11 @@ Dll0508Filter_SendNoReply(
     Ctx->CmdExpected = 0;
     InterlockedExchange(&Ctx->CmdState, 1);
     for (i = 0; i < Count; i++) {
-        NTSTATUS status = Dll0508Filter_SendByteSync(Ctx, Commands[i]);
-        if (!NT_SUCCESS(status)) {
+        if (!Dll0508Filter_SendByteWaitAck(Ctx, Commands[i])) {
             InterlockedExchange(&Ctx->CmdState, 0);
-            DLL0508_DBG(("Dll0508Filter: send %02x failed 0x%x\n",
-                         Commands[i], status));
             return FALSE;
         }
     }
-    /* Let trailing ACK bytes land in the ISR hook before clearing. */
-    Dll0508Filter_DelayMs(3);
     InterlockedExchange(&Ctx->CmdState, 0);
     return TRUE;
 }
@@ -1099,11 +1160,8 @@ Dll0508Filter_SendWithReplies(
     InterlockedExchange(&Ctx->CmdState, 1);
 
     for (i = 0; i < Count; i++) {
-        status = Dll0508Filter_SendByteSync(Ctx, Commands[i]);
-        if (!NT_SUCCESS(status)) {
+        if (!Dll0508Filter_SendByteWaitAck(Ctx, Commands[i])) {
             InterlockedExchange(&Ctx->CmdState, 0);
-            DLL0508_DBG(("Dll0508Filter: send %02x failed 0x%x\n",
-                         Commands[i], status));
             return FALSE;
         }
     }
@@ -1250,15 +1308,35 @@ Dll0508Filter_SendEnumCmd(
     return Dll0508Filter_SendNoReply(Ctx, &Command, 1) ? TRUE : FALSE;
 }
 
+static VOID Dll0508Filter_BringupMain(_In_ PDLL0508_FILTER_CONTEXT Ctx);
+
 VOID
 Dll0508Filter_EvtProbeWorkItem(
     _In_ WDFWORKITEM WorkItem
     )
 {
+    PDLL0508_FILTER_CONTEXT ctx = ProbeGetData(WorkItem)->Ctx;
+
+    /* Serialize bring-up: a spurious D0 bounce at boot re-enqueues the
+     * work item (see D0Entry); a duplicate must return silently -
+     * touching the shared command state or rewriting the brake/stage
+     * values would corrupt the run in progress (observed live
+     * 2026-12-16: duplicate overwrote stage/state with "braked"). */
+    if (InterlockedCompareExchange(&ctx->BringupActive, 1, 0) != 0) {
+        return;
+    }
+    Dll0508Filter_BringupMain(ctx);
+    InterlockedExchange(&ctx->BringupActive, 0);
+}
+
+static VOID
+Dll0508Filter_BringupMain(
+    _In_ PDLL0508_FILTER_CONTEXT ctx
+    )
+{
     static const UCHAR e6Probe[] = { 0xE6, 0xE6, 0xE9 };
     static const UCHAR e7Probe[] = { 0xE7, 0xE7, 0xE7, 0xE9 };
     static const UCHAR ecProbe[] = { 0xEC, 0xEC, 0xEC, 0xE9 };
-    PDLL0508_FILTER_CONTEXT ctx = ProbeGetData(WorkItem)->Ctx;
     BOOLEAN arm = FALSE;
     BOOLEAN anyOk = FALSE;
     BOOLEAN inCmdMode = FALSE;
@@ -1314,7 +1392,9 @@ Dll0508Filter_EvtProbeWorkItem(
     ctx->ScrollStep = scrollStep;
     ctx->ScrollFlags = scrollFlags;
 
-    if (enableTransform && transformStatus != DLL0508_STATUS_IDLE) {
+    if (enableTransform &&
+        transformStatus != DLL0508_STATUS_IDLE &&
+        !ctx->AttemptThisBoot) {
         /* Previous attempt bugchecked (or never cleaned up): refuse to
          * touch the pad until a human resets TransformStatus to 0. */
         Dll0508Filter_ProbeStage(ctx, L"braked-transform-status",
@@ -1342,6 +1422,7 @@ Dll0508Filter_EvtProbeWorkItem(
             return;
         }
         statusArmed = TRUE;
+        ctx->AttemptThisBoot = TRUE;
     }
 #else
     if (!arm) {
