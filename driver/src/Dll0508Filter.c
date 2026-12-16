@@ -74,6 +74,12 @@ Dll0508Filter_TryEnqueueBringup(_In_ PDLL0508_FILTER_CONTEXT Ctx);
 static volatile LONG g_BringupActive;
 static volatile LONG g_AttemptThisBoot;
 static volatile LONG g_BringupSeq;
+/* Context of the most recent AddDevice incarnation. PnP recreates the
+ * device object at boot (observed live 2026-12-16: two AddDevice
+ * calls, bring-up on the first incarnation wedged sending to its
+ * tearing-down I/O target). A work item whose context is no longer
+ * current must abort silently; the newest incarnation runs its own. */
+static volatile PVOID g_CurrentCtx;
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
@@ -81,6 +87,7 @@ static volatile LONG g_BringupSeq;
 #pragma alloc_text(PAGE, Dll0508Filter_EvtIoInternalDeviceControl)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Entry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Exit)
+#pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceRemove)
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
 #pragma alloc_text(PAGE, Dll0508Filter_EvtProbeWorkItem)
 #endif
@@ -432,6 +439,7 @@ Dll0508Filter_EvtDeviceAdd(
     pnpPowerCallbacks.Size = sizeof(pnpPowerCallbacks);
     pnpPowerCallbacks.EvtDeviceD0Entry = Dll0508Filter_EvtDeviceD0Entry;
     pnpPowerCallbacks.EvtDeviceD0Exit = Dll0508Filter_EvtDeviceD0Exit;
+    pnpPowerCallbacks.EvtDeviceRemove = Dll0508Filter_EvtDeviceRemove;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes,
@@ -467,6 +475,7 @@ Dll0508Filter_EvtDeviceAdd(
         WDF_OBJECT_ATTRIBUTES workAttributes;
 
         ctx->DeviceHandle = device;
+        (void)InterlockedExchangePointer(&g_CurrentCtx, ctx);
 #if DLL0508_ENABLE_TRANSFORM
         ctx->ScrollStep = DLL0508_DEFAULT_SCROLL_STEP;
 #endif
@@ -696,6 +705,27 @@ Dll0508Filter_EvtDeviceD0Exit(
     UNREFERENCED_PARAMETER(Device);
 #endif
     return STATUS_SUCCESS;
+}
+
+VOID
+Dll0508Filter_EvtDeviceRemove(
+    _In_ WDFDEVICE Device
+    )
+{
+    PAGED_CODE();
+
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    {
+        PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
+
+        Dll0508Filter_ProbeStage(ctx, L"devremove", STATUS_SUCCESS);
+        (void)InterlockedCompareExchangePointer(&g_CurrentCtx,
+                                                NULL,
+                                                ctx);
+    }
+#else
+    UNREFERENCED_PARAMETER(Device);
+#endif
 }
 
 #if DLL0508_ENABLE_TRANSFORM
@@ -1373,6 +1403,12 @@ Dll0508Filter_SendEnumCmd(
     return Dll0508Filter_SendNoReply(Ctx, &Command, 1) ? TRUE : FALSE;
 }
 
+static BOOLEAN
+Dll0508Filter_IsSuperseded(_In_ PDLL0508_FILTER_CONTEXT Ctx)
+{
+    return g_CurrentCtx != (PVOID)Ctx;
+}
+
 static VOID Dll0508Filter_BringupMain(_In_ PDLL0508_FILTER_CONTEXT Ctx);
 
 VOID
@@ -1433,6 +1469,15 @@ Dll0508Filter_BringupMain(
         return;
     }
 #endif
+    /* Let a boot-time device recreation settle: if PnP replaced this
+     * incarnation, the newest one's work item owns bring-up. Sending
+     * on a dying incarnation wedges in its tearing-down I/O target
+     * (observed live 2026-12-16: two AddDevice calls at boot). */
+    Dll0508Filter_DelayMs(3000);
+    if (Dll0508Filter_IsSuperseded(ctx)) {
+        Dll0508Filter_ProbeStage(ctx, L"wi-superseded", STATUS_SUCCESS);
+        return;
+    }
 
 #if DLL0508_ENABLE_PROBE
     /* One-shot arm: read + clear + flush BEFORE any command below. */
@@ -1521,6 +1566,10 @@ Dll0508Filter_BringupMain(
     }
 #endif
 
+    if (Dll0508Filter_IsSuperseded(ctx)) {
+        Dll0508Filter_ProbeStage(ctx, L"wi-superseded-mid", STATUS_SUCCESS);
+        return;
+    }
     /* Disable data reporting while we talk to the pad. */
     {
         BOOLEAN f5Ok = Dll0508Filter_SendEnumCmd(ctx, 0xF5);
@@ -1616,6 +1665,10 @@ Dll0508Filter_BringupMain(
     }
 
 #if DLL0508_ENABLE_TRANSFORM
+    if (Dll0508Filter_IsSuperseded(ctx)) {
+        Dll0508Filter_ProbeStage(ctx, L"wi-superseded-mid", STATUS_SUCCESS);
+        return;
+    }
     if (enableTransform &&
         ctx->Proto == ALPS_PROTO_V3 &&
         ctx->ProbeECOk &&
