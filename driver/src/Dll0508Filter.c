@@ -80,6 +80,7 @@ static volatile LONG g_BringupSeq;
  * tearing-down I/O target). A work item whose context is no longer
  * current must abort silently; the newest incarnation runs its own. */
 static volatile PVOID g_CurrentCtx;
+static volatile LONGLONG g_LastAddTick; /* unbiased tick of last AddDevice */
 /* Driver handle captured in DriverEntry. Registry helpers must use
  * this, never WdfDeviceGetDriver(deadDeviceHandle): a work item on a
  * dying incarnation dereferencing its deleted device handle is a
@@ -106,6 +107,7 @@ Dll0508Filter_GetDriverHandle(_In_ PDLL0508_FILTER_CONTEXT Ctx)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtIoInternalDeviceControl)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Entry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Exit)
+#pragma alloc_text(PAGE, Dll0508Filter_EvtDevicePrepareHardware)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceReleaseHardware)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceSurpriseRemoval)
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
@@ -459,6 +461,8 @@ Dll0508Filter_EvtDeviceAdd(
     pnpPowerCallbacks.Size = sizeof(pnpPowerCallbacks);
     pnpPowerCallbacks.EvtDeviceD0Entry = Dll0508Filter_EvtDeviceD0Entry;
     pnpPowerCallbacks.EvtDeviceD0Exit = Dll0508Filter_EvtDeviceD0Exit;
+    pnpPowerCallbacks.EvtDevicePrepareHardware =
+        Dll0508Filter_EvtDevicePrepareHardware;
     pnpPowerCallbacks.EvtDeviceReleaseHardware =
         Dll0508Filter_EvtDeviceReleaseHardware;
     pnpPowerCallbacks.EvtDeviceSurpriseRemoval =
@@ -499,6 +503,12 @@ Dll0508Filter_EvtDeviceAdd(
 
         ctx->DeviceHandle = device;
         (void)InterlockedExchangePointer(&g_CurrentCtx, ctx);
+        {
+            LARGE_INTEGER tick;
+
+            KeQueryUnbiasedInterruptTime(&tick);
+            InterlockedExchange64(&g_LastAddTick, tick.QuadPart);
+        }
 #if DLL0508_ENABLE_TRANSFORM
         ctx->ScrollStep = DLL0508_DEFAULT_SCROLL_STEP;
 #endif
@@ -730,6 +740,22 @@ Dll0508Filter_EvtDeviceD0Exit(
     return STATUS_SUCCESS;
 }
 
+/* No-op prepare: registering it enables EvtDeviceReleaseHardware
+ * delivery (KMDF only calls Release for resources acquired here). */
+NTSTATUS
+Dll0508Filter_EvtDevicePrepareHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesRaw,
+    _In_ WDFCMRESLIST ResourcesTranslated
+    )
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(ResourcesRaw);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+    PAGED_CODE();
+    return STATUS_SUCCESS;
+}
+
 /*
  * Incarnation-death signals available in KMDF 1.31 (there is no
  * EvtDeviceRemove field in WDF_PNPPOWER_EVENT_CALLBACKS): hardware
@@ -751,6 +777,9 @@ Dll0508Filter_EvtDeviceReleaseHardware(
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
 
         Dll0508Filter_ProbeStage(ctx, L"devrelease", STATUS_SUCCESS);
+#if DLL0508_ENABLE_TRANSFORM
+        InterlockedExchange(&ctx->StopInit, 1);
+#endif
         (void)InterlockedCompareExchangePointer(&g_CurrentCtx,
                                                 NULL,
                                                 ctx);
@@ -985,26 +1014,30 @@ Dll0508Filter_IsrHook(
     if (DataByte != NULL && *DataByte == 0xFA) {
         InterlockedIncrement(&ctx->TotalAcks);
     }
-    if (ctx->CmdState == 1 && DataByte != NULL) {
+    if (ctx->CmdState == 1 && DataByte != NULL &&
+        *DataByte != 0xFA && *DataByte != 0xFE) {
         UCHAR cmdByte = *DataByte;
+        LONG cmdIndex = InterlockedIncrement(&ctx->CmdReceived) - 1;
 
-        if (cmdByte != 0xFA && cmdByte != 0xFE) {
-            LONG cmdIndex = InterlockedIncrement(&ctx->CmdReceived) - 1;
-            if (cmdIndex >= 0 && cmdIndex < (LONG)ARRAYSIZE(ctx->CmdReply)) {
-                ctx->CmdReply[cmdIndex] = cmdByte;
-            }
-            if (ctx->CmdExpected > 0 &&
-                cmdIndex + 1 == ctx->CmdExpected) {
-                /* KeSetEvent is DISPATCH_LEVEL-max; the ISR hook runs
-                 * at DIRQL. Queue the DPC (legal at DIRQL) to signal.
-                 * Exact match only: extra bytes must not queue a stale
-                 * signal for the next transaction. */
-                (void)KeInsertQueueDpc(&ctx->CmdDpc, NULL, NULL);
-            }
+        if (cmdIndex >= 0 && cmdIndex < (LONG)ARRAYSIZE(ctx->CmdReply)) {
+            ctx->CmdReply[cmdIndex] = cmdByte;
+        }
+        if (ctx->CmdExpected > 0 &&
+            cmdIndex + 1 == ctx->CmdExpected) {
+            /* KeSetEvent is DISPATCH_LEVEL-max; the ISR hook runs
+             * at DIRQL. Queue the DPC (legal at DIRQL) to signal.
+             * Exact match only: extra bytes must not queue a stale
+             * signal for the next transaction. */
+            (void)KeInsertQueueDpc(&ctx->CmdDpc, NULL, NULL);
         }
         *ContinueProcessing = FALSE;
         return TRUE;
     }
+    /* FA/FE during a transaction fall through (ContinueProcessing
+     * TRUE below): i8042prt must see ACK/RESEND to complete its
+     * write queue. Swallowing them stalls its write thread and
+     * appears to provoke device resets (vendor chains them too).
+     * Data reply bytes above remain swallowed. */
 #endif
 
     if (ctx->UpperIsrHook != NULL) {
@@ -1523,11 +1556,35 @@ Dll0508Filter_BringupMain(
         return;
     }
 #endif
-    /* Let a boot-time device recreation settle: if PnP replaced this
-     * incarnation, the newest one's work item owns bring-up. Sending
-     * on a dying incarnation wedges in its tearing-down I/O target
-     * (observed live 2026-12-16: two AddDevice calls at boot). */
-    Dll0508Filter_DelayMs(3000);
+    /* Boot-time incarnation quiescence: PnP recreates the device
+     * object seconds after first AddDevice (observed live 2026-12-16,
+     * with or without a fresh install). Wait until no AddDevice has
+     * occurred for 5s (30s cap), aborting if superseded meanwhile;
+     * the newest incarnation's work item owns bring-up. Sending on a
+     * dying incarnation wedges in its tearing-down I/O target. */
+    {
+        LARGE_INTEGER startTime;
+        LARGE_INTEGER nowTime;
+
+        KeQueryUnbiasedInterruptTime(&startTime);
+        for (;;) {
+            LONGLONG lastAdd = g_LastAddTick;
+
+            if (Dll0508Filter_IsSuperseded(ctx)) {
+                Dll0508Filter_ProbeStage(ctx, L"wi-superseded",
+                                         STATUS_SUCCESS);
+                return;
+            }
+            KeQueryUnbiasedInterruptTime(&nowTime);
+            if (nowTime.QuadPart - lastAdd >= 50000000LL) {
+                break; /* 5s quiet (100ns units) */
+            }
+            if (nowTime.QuadPart - startTime.QuadPart >= 300000000LL) {
+                break; /* 30s cap */
+            }
+            Dll0508Filter_DelayMs(250);
+        }
+    }
     if (Dll0508Filter_IsSuperseded(ctx)) {
         Dll0508Filter_ProbeStage(ctx, L"wi-superseded", STATUS_SUCCESS);
         return;
