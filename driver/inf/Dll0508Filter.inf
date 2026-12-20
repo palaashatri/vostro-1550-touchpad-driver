@@ -18,7 +18,7 @@ Signature="$Windows NT$"
 Provider=%Provider%
 Class=Mouse
 ClassGUID={4D36E96F-E325-11CE-BFC1-08002BE10318}
-DriverVer=12/20/2026,1.1.8.0
+DriverVer=12/20/2026,1.1.9.0
 CatalogFile=Dll0508Filter.cat
 
 [DestinationDirs]
