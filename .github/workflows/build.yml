@@ -72,6 +72,10 @@ jobs:
         shell: cmd
         run: tests\build.cmd
 
+      - name: Build settings app
+        shell: cmd
+        run: app\build-settings.cmd
+
       - name: Upload driver binaries
         uses: actions/upload-artifact@v4
         with:
@@ -82,4 +86,5 @@ jobs:
             tools/build-check/pkg-probe-test/*
             tools/build-check/pkg-combined-build/pkg/Dll0508Filter.sys
             tools/build-check/pkg-combined-test/*
+            tools/build-check/app/TouchpadSettings.exe
           if-no-files-found: error

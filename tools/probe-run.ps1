@@ -19,6 +19,9 @@
 
     Log: tools\probe-run.log (survives a bugcheck / reboot)
 #>
+Write-Warning 'probe-run.ps1 is obsolete (it assumed AddDevice consumes the arm). Use tools\manual-bringup.ps1 instead.'
+exit 1
+
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\dellwithit\Documents\Default Project\dell-touchpad-driver'
 $id   = 'ACPI\DLL0508\4&2FABCE83&0'

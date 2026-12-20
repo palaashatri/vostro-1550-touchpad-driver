@@ -96,6 +96,11 @@ static WDFDRIVER g_DriverHandle;
  * EvtDeviceSurpriseRemoval clearing g_CurrentCtx, so the trigger can
  * never dereference a context whose device is being torn down. */
 static KSPIN_LOCK g_CtxLock;
+/* Driver-wide control device (\\.\Dll0508Bringup) and the number of live
+ * filter devices; the control device is deleted with the last filter
+ * device and recreated by the next EvtDeviceAdd. */
+static volatile PVOID g_ControlDevice;
+static volatile LONG g_FilterDeviceCount;
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
 static VOID
@@ -189,6 +194,72 @@ Dll0508Filter_RecordControlSetup(
 }
 #endif
 
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+/* Creates \\.\Dll0508Bringup (see rules below). Safe to call again after the
+ * control device was deleted with the last filter device. */
+static VOID
+Dll0508Filter_CreateControlDevice(_In_ WDFDRIVER Driver)
+{
+    PWDFDEVICE_INIT controlInit;
+    WDFDEVICE controlDevice = NULL;
+    WDF_IO_QUEUE_CONFIG controlQueueConfig;
+    NTSTATUS controlStatus;
+    DECLARE_CONST_UNICODE_STRING(
+        sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    DECLARE_CONST_UNICODE_STRING(
+        ntDeviceName, L"\\Device\\Dll0508Bringup");
+    DECLARE_CONST_UNICODE_STRING(
+        symlink, L"\\DosDevices\\Dll0508Bringup");
+
+    controlInit = WdfControlDeviceInitAllocate(Driver, &sddl);
+    if (controlInit == NULL) {
+        Dll0508Filter_RecordControlSetup(Driver, 1,
+                                         STATUS_INSUFFICIENT_RESOURCES);
+    } else {
+        controlStatus = WdfDeviceInitAssignName(controlInit,
+                                                &ntDeviceName);
+        Dll0508Filter_RecordControlSetup(Driver, 2, controlStatus);
+        if (!NT_SUCCESS(controlStatus)) {
+            WdfDeviceInitFree(controlInit);
+        } else {
+            controlStatus = WdfDeviceCreate(&controlInit,
+                                            WDF_NO_OBJECT_ATTRIBUTES,
+                                            &controlDevice);
+            Dll0508Filter_RecordControlSetup(Driver, 3,
+                                             controlStatus);
+            if (!NT_SUCCESS(controlStatus)) {
+                WdfDeviceInitFree(controlInit);
+            } else {
+                controlStatus = WdfDeviceCreateSymbolicLink(controlDevice,
+                                                            &symlink);
+                Dll0508Filter_RecordControlSetup(Driver, 4,
+                                                 controlStatus);
+                if (NT_SUCCESS(controlStatus)) {
+                    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
+                        &controlQueueConfig, WdfIoQueueDispatchSequential);
+                    controlQueueConfig.EvtIoDeviceControl =
+                        Dll0508Filter_EvtControlDeviceIoControl;
+                    controlStatus = WdfIoQueueCreate(
+                        controlDevice,
+                        &controlQueueConfig,
+                        WDF_NO_OBJECT_ATTRIBUTES,
+                        WDF_NO_HANDLE);
+                    Dll0508Filter_RecordControlSetup(Driver, 5,
+                                                     controlStatus);
+                }
+                WdfControlFinishInitializing(controlDevice);
+                if (NT_SUCCESS(controlStatus)) {
+                    (void)InterlockedExchangePointer(
+                        (PVOID volatile *)&g_ControlDevice, controlDevice);
+                    Dll0508Filter_RecordControlSetup(Driver, 6,
+                                                     STATUS_SUCCESS);
+                }
+            }
+        }
+    }
+}
+#endif
+
 NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
@@ -224,63 +295,8 @@ DriverEntry(
      *    (the framework delivers no I/O before that call).
      * Never fails DriverEntry; if setup fails only the user-mode
      * trigger is lost (still zero boot-time sends). */
-    {
-        PWDFDEVICE_INIT controlInit;
-        WDFDEVICE controlDevice;
-        WDF_IO_QUEUE_CONFIG controlQueueConfig;
-        NTSTATUS controlStatus;
-        DECLARE_CONST_UNICODE_STRING(
-            sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-        DECLARE_CONST_UNICODE_STRING(
-            ntDeviceName, L"\\Device\\Dll0508Bringup");
-        DECLARE_CONST_UNICODE_STRING(
-            symlink, L"\\DosDevices\\Dll0508Bringup");
+    Dll0508Filter_CreateControlDevice(g_DriverHandle);
 
-        controlInit = WdfControlDeviceInitAllocate(g_DriverHandle, &sddl);
-        if (controlInit == NULL) {
-            Dll0508Filter_RecordControlSetup(g_DriverHandle, 1,
-                                             STATUS_INSUFFICIENT_RESOURCES);
-        } else {
-            controlStatus = WdfDeviceInitAssignName(controlInit,
-                                                    &ntDeviceName);
-            Dll0508Filter_RecordControlSetup(g_DriverHandle, 2, controlStatus);
-            if (!NT_SUCCESS(controlStatus)) {
-                WdfDeviceInitFree(controlInit);
-            } else {
-                controlStatus = WdfDeviceCreate(&controlInit,
-                                                WDF_NO_OBJECT_ATTRIBUTES,
-                                                &controlDevice);
-                Dll0508Filter_RecordControlSetup(g_DriverHandle, 3,
-                                                 controlStatus);
-                if (!NT_SUCCESS(controlStatus)) {
-                    WdfDeviceInitFree(controlInit);
-                } else {
-                    controlStatus = WdfDeviceCreateSymbolicLink(controlDevice,
-                                                                &symlink);
-                    Dll0508Filter_RecordControlSetup(g_DriverHandle, 4,
-                                                     controlStatus);
-                    if (NT_SUCCESS(controlStatus)) {
-                        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
-                            &controlQueueConfig, WdfIoQueueDispatchSequential);
-                        controlQueueConfig.EvtIoDeviceControl =
-                            Dll0508Filter_EvtControlDeviceIoControl;
-                        controlStatus = WdfIoQueueCreate(
-                            controlDevice,
-                            &controlQueueConfig,
-                            WDF_NO_OBJECT_ATTRIBUTES,
-                            WDF_NO_HANDLE);
-                        Dll0508Filter_RecordControlSetup(g_DriverHandle, 5,
-                                                         controlStatus);
-                    }
-                    WdfControlFinishInitializing(controlDevice);
-                    if (NT_SUCCESS(controlStatus)) {
-                        Dll0508Filter_RecordControlSetup(g_DriverHandle, 6,
-                                                         STATUS_SUCCESS);
-                    }
-                }
-            }
-        }
-    }
 #endif
     return status;
 }
@@ -687,6 +703,21 @@ static VOID
 Dll0508Filter_EvtDeviceCleanup(_In_ WDFOBJECT Object)
 {
     Dll0508Filter_ClearCurrentCtx(FilterGetData((WDFDEVICE)Object));
+
+    /* Last filter device gone: delete the driver-wide control device so
+     * \\.\Dll0508Bringup disappears and the driver can unload on
+     * uninstall/update. WdfObjectDelete on a control device needs
+     * PASSIVE_LEVEL; if the framework ever calls this at DISPATCH we
+     * simply skip (the unload then waits for the next reboot, as before). */
+    if (InterlockedDecrement(&g_FilterDeviceCount) == 0 &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        WDFDEVICE control = (WDFDEVICE)InterlockedExchangePointer(
+            (PVOID volatile *)&g_ControlDevice, NULL);
+
+        if (control != NULL) {
+            WdfObjectDelete(control);
+        }
+    }
 }
 #endif
 
@@ -735,6 +766,15 @@ Dll0508Filter_EvtDeviceAdd(
         DLL0508_DBG(("Dll0508Filter: WdfDeviceCreate failed 0x%x\n", status));
         return status;
     }
+
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    /* Counted from here on: the cleanup callback (which decrements) now
+     * exists for this device even if a later step fails. */
+    InterlockedIncrement(&g_FilterDeviceCount);
+    if (g_ControlDevice == NULL) {
+        Dll0508Filter_CreateControlDevice(Driver);
+    }
+#endif
 
     /* Parallel dispatch is required for PS/2 port filters: i8042prt
      * sends the hook/connect requests synchronously to the top of the
@@ -1936,10 +1976,23 @@ Dll0508Filter_SendWithReplies(
     NTSTATUS status;
     ULONG i;
     ULONG copyCount;
+    ULONG extra = 0;
+
+    /* Each GETINFO-style F2 (ALPS nibble 0xA) answers with one device-ID
+     * byte ahead of the real reply. Count and skip those, otherwise the
+     * reply window is off by one and the register read fails. */
+    for (i = 0; i < Count; i++) {
+        if (Commands[i] == 0xF2) {
+            extra++;
+        }
+    }
+    if (ExpectedReplies + extra > ARRAYSIZE(Ctx->CmdReply)) {
+        return FALSE;
+    }
 
     KeClearEvent(&Ctx->CmdEvent);
     InterlockedExchange(&Ctx->CmdReceived, 0);
-    Ctx->CmdExpected = (LONG)ExpectedReplies;
+    Ctx->CmdExpected = (LONG)(ExpectedReplies + extra);
     InterlockedExchange(&Ctx->CmdState, 1);
 
     for (i = 0; i < Count; i++) {
@@ -1959,15 +2012,15 @@ Dll0508Filter_SendWithReplies(
                                    FALSE,
                                    &timeout);
     InterlockedExchange(&Ctx->CmdState, 0);
-    if (!NT_SUCCESS(status) ||
-        Ctx->CmdReceived < (LONG)ExpectedReplies) {
+    if (status != STATUS_SUCCESS ||
+        Ctx->CmdReceived < (LONG)(ExpectedReplies + extra)) {
         return FALSE;
     }
     copyCount = ExpectedReplies;
     if (copyCount > ReplyCapacity) {
         copyCount = ReplyCapacity;
     }
-    RtlCopyMemory(Replies, Ctx->CmdReply, copyCount);
+    RtlCopyMemory(Replies, &Ctx->CmdReply[extra], copyCount);
     return TRUE;
 }
 

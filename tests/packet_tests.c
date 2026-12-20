@@ -131,6 +131,12 @@ int main(void)
         CHECK(alps_decode_v3(p, &pkt) == 1, "v3 stick packet recognized");
         CHECK(pkt.kind == ALPS_PACKET_TRACKSTICK, "v3 kind=trackstick");
     }
+    /* Stick packet with p0 bit6 set must still be a stick packet. */
+    {
+        const uint8_t p[6] = {0xDF, 0x55, 0x2A, 0x0B, 0x1A, 0x3F};
+        CHECK(alps_decode_v3(p, &pkt) == 1, "v3 stick+bit6 recognized");
+        CHECK(pkt.kind == ALPS_PACKET_TRACKSTICK, "v3 stick+bit6 kind");
+    }
 
     /* ---- Dispatcher: unimplemented/unknown protocols refuse to decode
      * (caller falls back to PS/2 pass-through). ---- */
