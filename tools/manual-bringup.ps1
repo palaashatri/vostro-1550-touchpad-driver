@@ -10,8 +10,9 @@
          probe (ProbeOnConnect=1). EnableTransform stays 0 unless
          -Full is passed (ident-only first, register writes second).
       3. Clears diagnostic history values.
-      4. Fires the driver device-interface IOCTL, which enqueues the
-         bring-up work item on the stable, running device.
+      4. Fires the driver control-device IOCTL (\\.\Dll0508Bringup),
+         which enqueues the bring-up work item on the stable, running
+         device.
       5. Polls the registry diagnostics and prints the outcome.
 
     The driver never sends PS/2 commands at boot any more (boot-time
@@ -27,7 +28,6 @@ param([switch]$Full)
 
 $ErrorActionPreference = 'Continue'
 $mech = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters'
-$guidStr = '{6D9A4C21-8F3E-4B7A-9C1D-52E84703B592}'
 $ioctl = 0x222000  # CTL_CODE(FILE_DEVICE_UNKNOWN=0x22, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -76,54 +76,16 @@ Write-Host '--- firing device-interface IOCTL ---'
 $cs = @'
 using System;
 using System.Runtime.InteropServices;
-using System.Text;
 public static class Dll0508Trigger {
-    [DllImport("setupapi.dll", SetLastError=true)]
-    static extern IntPtr SetupDiGetClassDevs(ref Guid info, string enumerator, IntPtr hwndParent, uint flags);
-    [DllImport("setupapi.dll", SetLastError=true)]
-    static extern bool SetupDiEnumDeviceInterfaces(IntPtr devs, IntPtr devInfo, ref Guid info, uint memberIndex, ref SP_DEVICE_INTERFACE_DATA data);
-    [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)]
-    static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr devs, ref SP_DEVICE_INTERFACE_DATA data, IntPtr detail, uint size, out uint required, ref SP_DEVINFO_DATA info);
-    [DllImport("setupapi.dll", SetLastError=true)]
-    static extern bool SetupDiDestroyDeviceInfoList(IntPtr devs);
     [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
     static extern IntPtr CreateFile(string name, uint access, uint shareMode, IntPtr sec, uint creation, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool DeviceIoControl(IntPtr dev, uint code, IntPtr inBuf, uint inSize, IntPtr outBuf, uint outSize, out uint returned, IntPtr overlapped);
     [DllImport("kernel32.dll", SetLastError=true)]
     static extern bool CloseHandle(IntPtr h);
-    [StructLayout(LayoutKind.Sequential)]
-    struct SP_DEVICE_INTERFACE_DATA { public uint cbSize; public Guid InterfaceClassGuid; public uint Flags; public IntPtr Reserved; }
-    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
-    struct SP_DEVINFO_DATA { public uint cbSize; public Guid ClassGuid; public uint DevInst; public IntPtr Reserved; }
-    public static string GetPath(string guidText) {
-        Guid g = new Guid(guidText);
-        IntPtr devs = SetupDiGetClassDevs(ref g, null, IntPtr.Zero, 0x12); // DIGCF_PRESENT|DIGCF_DEVICEINTERFACE
-        if (devs == IntPtr.Zero || devs == new IntPtr(-1)) return null;
-        try {
-            SP_DEVICE_INTERFACE_DATA data = new SP_DEVICE_INTERFACE_DATA();
-            data.cbSize = (uint)Marshal.SizeOf(data);
-            if (!SetupDiEnumDeviceInterfaces(devs, IntPtr.Zero, ref g, 0, ref data)) return null;
-            uint required = 0;
-            SP_DEVINFO_DATA info0 = new SP_DEVINFO_DATA();
-            info0.cbSize = (uint)Marshal.SizeOf(info0);
-            SetupDiGetDeviceInterfaceDetail(devs, ref data, IntPtr.Zero, 0, out required, ref info0);
-            byte[] buf = new byte[required];
-            GCHandle h = GCHandle.Alloc(buf, GCHandleType.Pinned);
-            try {
-                SP_DEVINFO_DATA info = new SP_DEVINFO_DATA();
-                info.cbSize = (uint)Marshal.SizeOf(info);
-                // first 4 bytes of detail buffer = cbSize field
-                Marshal.WriteInt32(h.AddrOfPinnedObject(), (int)Marshal.SizeOf(typeof(uint)));
-                if (!SetupDiGetDeviceInterfaceDetail(devs, ref data, h.AddrOfPinnedObject(), required, out required, ref info)) return null;
-                return Marshal.PtrToStringUni(IntPtr.Add(h.AddrOfPinnedObject(), 4));
-            } finally { h.Free(); }
-        } finally { SetupDiDestroyDeviceInfoList(devs); }
-    }
     public static bool Fire(string path, uint code, out int gle) {
-        IntPtr h = CreateFile(path, 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); // GENERIC_WRITE (READ denied by interface ACL), share all, OPEN_EXISTING
-        gle = Marshal.GetLastWin32Error();
-        if (h == new IntPtr(-1)) return false;
+        IntPtr h = CreateFile(path, 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); // GENERIC_WRITE, share all, OPEN_EXISTING
+        if (h == new IntPtr(-1)) { gle = Marshal.GetLastWin32Error(); return false; }
         try {
             uint ret;
             bool ok = DeviceIoControl(h, code, IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero);
@@ -139,19 +101,8 @@ try {
     Write-Host "ERROR compiling trigger helper: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
-# Device path from the registry DeviceClasses key (deterministic;
-# SetupDi enumeration proved unreliable here).
-$dcKey = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceClasses\$guidStr"
-$entry = Get-ChildItem $dcKey -ErrorAction SilentlyContinue | Select-Object -First 1
-$path = $null
-if ($entry) {
-    $raw = $entry.PSChildName
-    if ($raw.StartsWith('##?#')) { $path = '\\?\' + $raw.Substring(4) }
-}
-if (-not $path) {
-    Write-Host 'ERROR: Dll0508 device interface not found (driver installed? started?)' -ForegroundColor Red
-    exit 1
-}
+# Control device symlink created in DriverEntry (see Dll0508Filter.c).
+$path = '\\.\Dll0508Bringup'
 Write-Host "DEVICE_PATH=$path"
 $gle = 0
 $ok = [Dll0508Trigger]::Fire($path, [uint32]$ioctl, [ref]$gle)

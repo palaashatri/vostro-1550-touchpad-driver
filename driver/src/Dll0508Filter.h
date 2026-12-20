@@ -65,11 +65,11 @@
 #define DLL0508_RING_SIZE 4096u /* power of two */
 #define DLL0508_RING_MASK (DLL0508_RING_SIZE - 1u)
 
-/* Manual bring-up trigger (user-mode DeviceIoControl on the device
- * interface GUID_DLL0508_BRINGUP in the .c). Firing this - never boot
- * callbacks - enqueues the one-shot bring-up work item. The script
- * (tools/manual-bringup.ps1) sets ProbeOnConnect=1 first; without the
- * arm the work item is a no-op. */
+/* Manual bring-up trigger (user-mode DeviceIoControl on the control
+ * device \\.\Dll0508Bringup created in DriverEntry). Firing this -
+ * never boot callbacks - enqueues the one-shot bring-up work item. The
+ * script (tools/manual-bringup.ps1) sets ProbeOnConnect=1 first;
+ * without the arm the work item is a no-op. */
 #define DLL0508_TRIGGER_BRINGUP_IOCTL \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
@@ -214,8 +214,6 @@ DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD Dll0508Filter_EvtDeviceAdd;
 EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL
     Dll0508Filter_EvtIoInternalDeviceControl;
-EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL
-    Dll0508Filter_EvtIoDeviceControl;
 
 EVT_WDF_DEVICE_D0_ENTRY Dll0508Filter_EvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT Dll0508Filter_EvtDeviceD0Exit;

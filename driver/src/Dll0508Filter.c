@@ -61,13 +61,11 @@ Dll0508Filter_WriteULongValue(
 static VOID Dll0508Filter_DelayMs(_In_ LONG Milliseconds);
 #endif
 
-/* Manual-trigger device interface (bring-up IOCTL). The GUID string
- * form is {6D9A4C21-8F3E-4B7A-9C1D-52E84703B592}; tools/manual-bringup.ps1
- * uses it to find the device path. */
-static const GUID GUID_DLL0508_BRINGUP = {
-    0x6d9a4c21, 0x8f3e, 0x4b7a,
-    { 0x9c, 0x1d, 0x52, 0xe8, 0x47, 0x03, 0xb5, 0x92 }
-};
+/* Manual bring-up trigger control device name (user-mode path
+ * \\.\Dll0508Bringup). Created in DriverEntry. A dedicated control
+ * device is required because a PnP device interface resolves to the
+ * TOP of the device stack (mouclass), which rejects unknown IOCTLs with
+ * STATUS_INVALID_DEVICE_REQUEST before they can reach this filter. */
 
 /*
  * Driver-wide bring-up state (see Dll0508Filter.h for why this is not
@@ -89,6 +87,22 @@ static volatile LONGLONG g_LastAddTick; /* unbiased tick of last AddDevice */
  * dying incarnation dereferencing its deleted device handle is a
  * use-after-free (candidate cause of the 2026-12-16 blue screen). */
 static WDFDRIVER g_DriverHandle;
+/* Serializes the control-device trigger (reading g_CurrentCtx +
+ * enqueueing its work item) against EvtDeviceReleaseHardware /
+ * EvtDeviceSurpriseRemoval clearing g_CurrentCtx, so the trigger can
+ * never dereference a context whose device is being torn down. */
+static KSPIN_LOCK g_CtxLock;
+
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+static VOID
+Dll0508Filter_EvtControlDeviceIoControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode
+    );
+#endif
 
 static WDFDRIVER
 Dll0508Filter_GetDriverHandle(_In_ PDLL0508_FILTER_CONTEXT Ctx)
@@ -104,17 +118,39 @@ Dll0508Filter_GetDriverHandle(_In_ PDLL0508_FILTER_CONTEXT Ctx)
 #endif
 }
 
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+static VOID
+Dll0508Filter_SetCurrentCtx(_In_ PDLL0508_FILTER_CONTEXT Ctx)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+    (void)InterlockedExchangePointer(&g_CurrentCtx, Ctx);
+    KeReleaseSpinLock(&g_CtxLock, oldIrql);
+}
+
+static VOID
+Dll0508Filter_ClearCurrentCtx(_In_ PDLL0508_FILTER_CONTEXT Ctx)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+    (void)InterlockedCompareExchangePointer(&g_CurrentCtx, NULL, Ctx);
+    KeReleaseSpinLock(&g_CtxLock, oldIrql);
+}
+#endif
+
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, DriverEntry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceAdd)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtIoInternalDeviceControl)
-#pragma alloc_text(PAGE, Dll0508Filter_EvtIoDeviceControl)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Entry)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceD0Exit)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDevicePrepareHardware)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceReleaseHardware)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceSurpriseRemoval)
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+#pragma alloc_text(PAGE, Dll0508Filter_EvtControlDeviceIoControl)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtProbeWorkItem)
 #endif
 #endif
@@ -129,6 +165,7 @@ DriverEntry(
     NTSTATUS status;
 
     WDF_DRIVER_CONFIG_INIT(&config, Dll0508Filter_EvtDeviceAdd);
+    KeInitializeSpinLock(&g_CtxLock);
 
     status = WdfDriverCreate(DriverObject,
                              RegistryPath,
@@ -137,7 +174,61 @@ DriverEntry(
                              &g_DriverHandle);
     if (!NT_SUCCESS(status)) {
         DLL0508_DBG(("Dll0508Filter: WdfDriverCreate failed 0x%x\n", status));
+        return status;
     }
+
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    /* Manual bring-up trigger: control device \\.\Dll0508Bringup with a
+     * default sequential queue. Admin-only SDDL (SYSTEM + Builtin
+     * Administrators, GENERIC_ALL). Never fails DriverEntry; if this
+     * fails only the user-mode trigger is lost (no boot-time sends). */
+    {
+        PWDFDEVICE_INIT controlInit;
+        WDFDEVICE controlDevice;
+        WDF_IO_QUEUE_CONFIG controlQueueConfig;
+        NTSTATUS controlStatus;
+        DECLARE_CONST_UNICODE_STRING(
+            sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        DECLARE_CONST_UNICODE_STRING(
+            symlink, L"\\DosDevices\\Dll0508Bringup");
+
+        controlInit = WdfControlDeviceInitAllocate(g_DriverHandle, &sddl);
+        if (controlInit == NULL) {
+            DLL0508_DBG(("Dll0508Filter: control init alloc failed\n"));
+        } else {
+            WdfDeviceInitSetDeviceType(controlInit, FILE_DEVICE_UNKNOWN);
+            controlStatus = WdfDeviceCreate(&controlInit,
+                                            WDF_NO_OBJECT_ATTRIBUTES,
+                                            &controlDevice);
+            if (!NT_SUCCESS(controlStatus)) {
+                WdfDeviceInitFree(controlInit);
+                DLL0508_DBG(("Dll0508Filter: control device create failed 0x%x\n",
+                             controlStatus));
+            } else {
+                controlStatus = WdfDeviceCreateSymbolicLink(controlDevice,
+                                                            &symlink);
+                if (!NT_SUCCESS(controlStatus)) {
+                    DLL0508_DBG(("Dll0508Filter: control symlink failed 0x%x\n",
+                                 controlStatus));
+                } else {
+                    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
+                        &controlQueueConfig, WdfIoQueueDispatchSequential);
+                    controlQueueConfig.EvtIoDeviceControl =
+                        Dll0508Filter_EvtControlDeviceIoControl;
+                    controlStatus = WdfIoQueueCreate(
+                        controlDevice,
+                        &controlQueueConfig,
+                        WDF_NO_OBJECT_ATTRIBUTES,
+                        WDF_NO_HANDLE);
+                    if (!NT_SUCCESS(controlStatus)) {
+                        DLL0508_DBG(("Dll0508Filter: control queue failed 0x%x\n",
+                                     controlStatus));
+                    }
+                }
+            }
+        }
+    }
+#endif
     return status;
 }
 
@@ -495,7 +586,6 @@ Dll0508Filter_EvtDeviceAdd(
                                            WdfIoQueueDispatchParallel);
     queueConfig.EvtIoInternalDeviceControl =
         Dll0508Filter_EvtIoInternalDeviceControl;
-    queueConfig.EvtIoDeviceControl = Dll0508Filter_EvtIoDeviceControl;
 
     status = WdfIoQueueCreate(device,
                               &queueConfig,
@@ -506,17 +596,10 @@ Dll0508Filter_EvtDeviceAdd(
         return status;
     }
 
-    /* Manual-trigger interface: user mode opens this path and sends
-     * DLL0508_TRIGGER_BRINGUP_IOCTL well after boot (see
-     * EvtIoDeviceControl). Failure only loses the manual trigger. */
-    status = WdfDeviceCreateDeviceInterface(device,
-                                            &GUID_DLL0508_BRINGUP,
-                                            NULL);
-    if (!NT_SUCCESS(status)) {
-        DLL0508_DBG(("Dll0508Filter: create interface failed 0x%x\n",
-                     status));
-        status = STATUS_SUCCESS;
-    }
+    /* User-mode manual trigger lives on the driver-wide control device
+     * \\.\Dll0508Bringup created in DriverEntry (a PnP device interface
+     * would resolve to the top of the stack, mouclass, which rejects
+     * unknown IOCTLs before they reach this filter). */
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     {
@@ -525,7 +608,7 @@ Dll0508Filter_EvtDeviceAdd(
         WDF_OBJECT_ATTRIBUTES workAttributes;
 
         ctx->DeviceHandle = device;
-        (void)InterlockedExchangePointer(&g_CurrentCtx, ctx);
+        Dll0508Filter_SetCurrentCtx(ctx);
         {
             ULONGLONG tick = KeQueryUnbiasedInterruptTime();
 
@@ -673,7 +756,7 @@ Dll0508Filter_EvtIoInternalDeviceControl(
          * seconds after boot; sends from a work item on the dying
          * incarnation wedged and crashed shutdown/boot repeatedly
          * (observed live 2026-12-16). Bring-up runs only when the
-         * user fires the device-interface IOCTL well after boot. */
+         * user fires the control-device IOCTL well after boot. */
 #endif
         break;
     }
@@ -688,17 +771,27 @@ Dll0508Filter_EvtIoInternalDeviceControl(
     Dll0508Filter_PassThrough(Request, device);
 }
 
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
 /*
- * User-mode manual trigger (device interface). Enqueues the bring-up
+ * User-mode manual trigger on the driver's control device
+ * (\\.\Dll0508Bringup, created in DriverEntry). Enqueues the bring-up
  * work item; the work item itself enforces the one-shot arm + brake
  * gates, so firing this without an arm is a harmless no-op. This is
  * the ONLY enqueue site for bring-up (boot callbacks never enqueue):
  * PnP recreates the device object and reloads the driver seconds
  * after boot, and sends racing that churn wedged/crashed the machine
  * repeatedly (observed live 2026-12-16, incl. two system restores).
+ *
+ * g_CtxLock makes the lookup + enqueue atomic with respect to
+ * EvtDeviceReleaseHardware / SurpriseRemoval clearing g_CurrentCtx, so
+ * the device context can never be freed underneath us. The work item
+ * itself is parented to the PnP device; if the device is torn down
+ * after enqueue, KMDF drains the work item before freeing the context
+ * and the worker's IsSuperseded/StopInit checks make it return
+ * silently. WdfWorkItemEnqueue is legal at DISPATCH_LEVEL.
  */
-VOID
-Dll0508Filter_EvtIoDeviceControl(
+static VOID
+Dll0508Filter_EvtControlDeviceIoControl(
     _In_ WDFQUEUE Queue,
     _In_ WDFREQUEST Request,
     _In_ size_t OutputBufferLength,
@@ -706,36 +799,27 @@ Dll0508Filter_EvtIoDeviceControl(
     _In_ ULONG IoControlCode
     )
 {
-    WDFDEVICE device;
+    KIRQL oldIrql;
     PDLL0508_FILTER_CONTEXT ctx;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
 
+    UNREFERENCED_PARAMETER(Queue);
     UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
     PAGED_CODE();
 
-    device = WdfIoQueueGetDevice(Queue);
-    ctx = FilterGetData(device);
-
-#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
-    /* Diagnostic: runs at handler entry; ProbeStatus records the
-     * received control code in hex. */
-    Dll0508Filter_ProbeStage(ctx, L"ioctl-seen", (NTSTATUS)IoControlCode);
-#endif
-
     if (IoControlCode == DLL0508_TRIGGER_BRINGUP_IOCTL) {
-#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
-        if (ctx->ProbeWorkItem != NULL) {
+        KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+        ctx = (PDLL0508_FILTER_CONTEXT)g_CurrentCtx;
+        if (ctx != NULL && ctx->ProbeWorkItem != NULL) {
             WdfWorkItemEnqueue(ctx->ProbeWorkItem);
             status = STATUS_SUCCESS;
         }
-#else
-        UNREFERENCED_PARAMETER(ctx);
-        status = STATUS_NOT_SUPPORTED;
-#endif
+        KeReleaseSpinLock(&g_CtxLock, oldIrql);
     }
     WdfRequestComplete(Request, status);
 }
+#endif
 
 NTSTATUS
 Dll0508Filter_EvtDeviceD0Entry(
@@ -839,9 +923,7 @@ Dll0508Filter_EvtDeviceReleaseHardware(
 #if DLL0508_ENABLE_TRANSFORM
         InterlockedExchange(&ctx->StopInit, 1);
 #endif
-        (void)InterlockedCompareExchangePointer(&g_CurrentCtx,
-                                                NULL,
-                                                ctx);
+        Dll0508Filter_ClearCurrentCtx(ctx);
     }
 #else
     UNREFERENCED_PARAMETER(Device);
@@ -860,9 +942,7 @@ Dll0508Filter_EvtDeviceSurpriseRemoval(
     {
         PDLL0508_FILTER_CONTEXT ctx = FilterGetData(Device);
 
-        (void)InterlockedCompareExchangePointer(&g_CurrentCtx,
-                                                NULL,
-                                                ctx);
+        Dll0508Filter_ClearCurrentCtx(ctx);
     }
 #else
     UNREFERENCED_PARAMETER(Device);
@@ -1613,8 +1693,8 @@ Dll0508Filter_BringupMain(
         return;
     }
 #endif
-    /* Manual on-demand trigger only (device-interface IOCTL, see
-     * EvtIoDeviceControl): the user fires this well after boot, when
+    /* Manual on-demand trigger only (control-device IOCTL, see
+     * EvtControlDeviceIoControl): the user fires this well after boot, when
      * the device incarnation is long stable. Boot-time incarnation
      * churn (PnP recreates the device object + reloads the driver
      * seconds after boot - observed live 2026-12-16) is therefore
