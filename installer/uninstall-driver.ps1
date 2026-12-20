@@ -54,4 +54,10 @@ if ($DisableTestSigning) {
 } else {
     Write-Host 'Test signing left unchanged (use -DisableTestSigning to turn it off + reboot).'
 }
-Write-Host 'Done. Touchpad should behave stock again.'
+$finalStack = (Get-PnpDeviceProperty -InstanceId $id -KeyName DEVPKEY_Device_Stack -ErrorAction SilentlyContinue).Data -join ' '
+if ($finalStack -like '*ApfiltrService*') {
+    Write-Host 'Done. Touchpad should behave stock again (a reboot may be needed if the old driver was still loaded).'
+} else {
+    Write-Host "WARNING: ApfiltrService is not in the stack ($finalStack). Reboot and re-check, or restore via System Restore." -ForegroundColor Yellow
+    exit 3
+}

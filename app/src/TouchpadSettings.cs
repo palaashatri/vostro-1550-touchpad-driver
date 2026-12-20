@@ -1117,8 +1117,13 @@ namespace Dell0508FilterSettings
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse"))
             {
                 if (k == null) return;
-                object sp = k.GetValue("MouseSpeed");
-                if (sp != null) trPointerSpeed.Value = Convert.ToInt32(sp) + 10;
+                // MouseSensitivity (1..20, default 10) is the pointer speed;
+                // MouseSpeed is the acceleration flag and must not be touched.
+                object sp = k.GetValue("MouseSensitivity");
+                int spv;
+                if (sp != null && int.TryParse(Convert.ToString(sp), out spv))
+                    trPointerSpeed.Value = Math.Max(trPointerSpeed.Minimum,
+                                           Math.Min(trPointerSpeed.Maximum, spv));
                 trDoubleClick.Value = Math.Max(100, Math.Min(1000, Working.DoubleClickSpeed));
                 chkSwap.Checked = Working.SwapExternalMouseButtons;
             }
@@ -1141,7 +1146,7 @@ namespace Dell0508FilterSettings
                 {
                     if (k != null)
                     {
-                        k.SetValue("MouseSpeed", (trPointerSpeed.Value - 10).ToString(),
+                        k.SetValue("MouseSensitivity", trPointerSpeed.Value.ToString(),
                                    RegistryValueKind.String);
                     }
                 }

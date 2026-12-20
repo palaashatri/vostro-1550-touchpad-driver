@@ -122,6 +122,14 @@ marked as feedback or hypothesis.
 | 1.1.6.0 | Wheel flags -> `MOUSE_WHEEL`/`MOUSE_HWHEEL` in `ButtonFlags` + signed delta in `ButtonData`; `PointerScale=4` w/ remainder accumulator; `ScrollStep=80`; taps 1F left / 2F right / 3F middle; v3 fluke filter | ident + full v3 OK 16:05 | **Functional but not good enough** - see section 4 |
 | 1.1.7.0 | `PointerSpeed` (percent) + `PointerAccel` ramp replacing `PointerScale`; `TapMoveMax`/`TapTimeMs` tunables (defaults 30 counts / 250 ms); post-gesture tap lockout; multi-finger count from bitmap firmware count; live settings-reload IOCTL `0x222004`; GUI wired to driver Parameters + natural-scroll checkboxes; app manifest requireAdministrator | ident + full v3 OK 16:54 | **Pending user test** (section 4) |
 
+| 1.1.8.0 | Review fixes (issues #2-#13, #17): non-pageable control IOCTL; D0Entry clears transform; FF reset on failed init; transform ISR passes ACK/RESEND (at packet boundary) and i8042prt reset traffic through; transform armed before F4; context pointer set in PrepareHardware + cleared on cleanup; wheel clamp; `manual-bringup.ps1 -ResetBrake` | CI run `50624884576` on `ccc8e2f`, restore point #28, installed 18:00, bring-up auto-run 18:03: `transform-active`, `TransformStatus=2` | **Pending user test** |
+
+**Correction to section 2:** safeguard 5 (brake) is enforced by `manual-bringup.ps1`
+(refuses unless `-ResetBrake` when `TransformStatus != 0`); the driver itself
+lets a second attempt in the same driver load through (`g_AttemptThisBoot`).
+Safeguard 7: on failure after register writes the driver now sends `FF`
+(reset) before `F4`; before 1.1.8.0 it only sent `EA`/`F4`.
+
 ---
 
 ## 4. Physical test feedback

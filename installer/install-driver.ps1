@@ -46,10 +46,35 @@ if (Test-Path $cer) {
     Write-Warning "Certificate file not found ($cer); continuing - install will fail if the cert is untrusted."
 }
 
+# --- restore point (mandatory) ---
+try {
+    $srKey = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\SystemRestore'
+    $oldFreq = (Get-ItemProperty $srKey -Name SystemRestorePointCreationFrequency -ErrorAction SilentlyContinue).SystemRestorePointCreationFrequency
+    New-ItemProperty $srKey -Name SystemRestorePointCreationFrequency -Value 0 -PropertyType DWord -Force | Out-Null
+    try { Checkpoint-Computer -Description 'Before Dll0508Filter install' -RestorePointType MODIFY_SETTINGS -ErrorAction Stop }
+    finally {
+        if ($null -ne $oldFreq) { New-ItemProperty $srKey -Name SystemRestorePointCreationFrequency -Value $oldFreq -PropertyType DWord -Force | Out-Null }
+        else { Remove-ItemProperty $srKey -Name SystemRestorePointCreationFrequency -ErrorAction SilentlyContinue }
+    }
+    Write-Host 'System Restore point created.'
+} catch {
+    Write-Host "ERROR: could not create a restore point ($($_.Exception.Message)); aborting." -ForegroundColor Red
+    exit 1
+}
+
+# --- leave the driver inert at boot: disarm all bring-up gates ---
+$params = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters'
+if (Test-Path $params) {
+    foreach ($n in 'EnableTransform','ProbeOnConnect','TransformStatus') {
+        New-ItemProperty $params -Name $n -Value 0 -PropertyType DWord -Force | Out-Null
+    }
+}
+
 # --- install ---
 Write-Host 'Installing driver package...'
 pnputil /add-driver (Join-Path $pkg 'Dll0508Filter.inf') /install
-if ($LASTEXITCODE -ne 0) { Write-Host "pnputil failed ($LASTEXITCODE)." -ForegroundColor Red; exit $LASTEXITCODE }
+if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { Write-Host "pnputil failed ($LASTEXITCODE)." -ForegroundColor Red; exit $LASTEXITCODE }
+if ($LASTEXITCODE -eq 3010) { Write-Host 'Reboot required to finish the install.' -ForegroundColor Yellow }
 
 Start-Sleep -Seconds 2
 Write-Host '--- device stack (expect Dll0508Filter above i8042prt) ---'
