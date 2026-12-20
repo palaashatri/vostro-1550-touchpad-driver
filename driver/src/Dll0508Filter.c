@@ -2379,7 +2379,9 @@ Dll0508Filter_BringupMain(
             ? TRUE : FALSE;
         proto = alps_classify(ctx->ProbeE7Ok ? ctx->ProbeE7 : NULL,
                               ctx->ProbeECOk ? ctx->ProbeEC : NULL);
+#if DLL0508_ENABLE_TRANSFORM
         prevProto = ctx->Proto;
+#endif
         ctx->Proto = proto;
 
         DLL0508_DBG(("Dll0508Filter: probe E6ok=%d %02x %02x %02x | "
