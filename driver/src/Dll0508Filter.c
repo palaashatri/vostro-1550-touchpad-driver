@@ -2237,6 +2237,7 @@ Dll0508Filter_BringupMain(
     BOOLEAN enableTransform = FALSE;
     BOOLEAN statusArmed = FALSE;
     LONG wasActive = 0;
+    alps_proto_t prevProto = ctx->Proto;
     ULONG transformStatus = DLL0508_STATUS_IDLE;
 #endif
 
@@ -2335,13 +2336,16 @@ Dll0508Filter_BringupMain(
                                  f5Ok ? STATUS_SUCCESS
                                       : STATUS_UNSUCCESSFUL);
         if (!f5Ok) {
-            (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
 #if DLL0508_ENABLE_TRANSFORM
             /* Nothing was changed on the pad: if it was transforming,
-             * keep it that way (hardware and decoder stay matched). */
+             * re-arm the decoder BEFORE F4 so no packet slips through
+             * to the stock parser (hardware and decoder stay matched). */
             if (wasActive && !ctx->StopInit) {
                 InterlockedExchange(&ctx->TransformActive, 1);
             }
+#endif
+            (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
+#if DLL0508_ENABLE_TRANSFORM
             (void)Dll0508Filter_ProbeWriteValue(ctx,
                                                 L"Dll0508TransformState",
                                                 L"f5-failed");
@@ -2375,6 +2379,7 @@ Dll0508Filter_BringupMain(
             ? TRUE : FALSE;
         proto = alps_classify(ctx->ProbeE7Ok ? ctx->ProbeE7 : NULL,
                               ctx->ProbeECOk ? ctx->ProbeEC : NULL);
+        prevProto = ctx->Proto;
         ctx->Proto = proto;
 
         DLL0508_DBG(("Dll0508Filter: probe E6ok=%d %02x %02x %02x | "
@@ -2600,6 +2605,10 @@ Dll0508Filter_BringupMain(
             if (!resetOk && !ctx->StopInit) {
                 /* Pad mode unknown, most likely still absolute: keep the
                  * decoder so packets are not fed to the stock parser. */
+                /* Decoder needs the v3 protocol it had, not the (possibly
+                 * failed) re-probe classification. Restore before arming,
+                 * and arm before F4. */
+                ctx->Proto = prevProto;
                 InterlockedExchange(&ctx->TransformActive, 1);
             }
         }
