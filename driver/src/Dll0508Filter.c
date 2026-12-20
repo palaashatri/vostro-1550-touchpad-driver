@@ -2588,9 +2588,20 @@ Dll0508Filter_BringupMain(
             static const UCHAR resetCmd[] = { 0xFF };
             UCHAR resetReply[2];
 
-            (void)Dll0508Filter_SendWithReplies(
+            BOOLEAN resetOk = Dll0508Filter_SendWithReplies(
                 ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
                 resetReply, sizeof(resetReply));
+
+            if (!resetOk) {
+                resetOk = Dll0508Filter_SendWithReplies(
+                    ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
+                    resetReply, sizeof(resetReply));
+            }
+            if (!resetOk && !ctx->StopInit) {
+                /* Pad mode unknown, most likely still absolute: keep the
+                 * decoder so packets are not fed to the stock parser. */
+                InterlockedExchange(&ctx->TransformActive, 1);
+            }
         }
 #endif
         (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
