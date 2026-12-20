@@ -1,4 +1,4 @@
-// Dell0508 touchpad - combined installer (driver + settings app).
+﻿// Dell0508 touchpad - combined installer (driver + settings app).
 //
 // One self-contained, elevated console executable. The signed driver package,
 // the settings app and the test certificate are embedded as resources
@@ -185,7 +185,7 @@ internal static class Setup
             // must have selected exactly that INF (same-version look-alikes don't pass).
             Match pm = Regex.Match(outp, @"Published Name:\s*(oem\d+\.inf)", RegexOptions.IgnoreCase);
             string selInf = DeviceInfPath(devs[0]);
-            bool infOk = !pm.Success || string.Equals(pm.Groups[1].Value, selInf, StringComparison.OrdinalIgnoreCase);
+            bool infOk = pm.Success && string.Equals(pm.Groups[1].Value, selInf, StringComparison.OrdinalIgnoreCase);
             if (cur != version || !infOk || stk.IndexOf("Dll0508Filter", StringComparison.OrdinalIgnoreCase) < 0)
             {
                 Log("ERROR: pnputil said up-to-date but the device reports driver '" + cur + "' (INF '" + selInf + "') with stack '" + stk + "'; not our " + version + " package " + (pm.Success ? pm.Groups[1].Value : "?") + ".");
@@ -311,7 +311,7 @@ internal static class Setup
             string armedBoot = null;
             using (RegistryKey s = Registry.LocalMachine.OpenSubKey(StateKey)) { if (s != null) armedBoot = s.GetValue("ArmedBoot") as string; }
             // /resetbrake always re-runs the activation: live state can differ from the registry (e.g. after resume).
-            if (!resetBrake && status == 2 && state == "active" && armedBoot == bootId) { Log("Already active in this boot (TransformStatus=2). Nothing to do."); return 0; }
+            if (!resetBrake && bootId != "unknown" && status == 2 && state == "active" && armedBoot == bootId) { Log("Already active in this boot (TransformStatus=2). Nothing to do."); return 0; }
             if (status != 0 && !resetBrake)
             {
                 Log("ABORT: boot-loop brake set (TransformStatus=" + status + "). A previous attempt may have crashed. Re-run '/arm /resetbrake' if you are sure.");
@@ -372,7 +372,8 @@ internal static class Setup
         Log("Device: " + DeviceStatusLine(devs[0]));
         if (stage == "transform-active")
         {
-            using (RegistryKey s = Registry.LocalMachine.CreateSubKey(StateKey)) s.SetValue("ArmedBoot", BootId());
+            string bid = BootId();
+            if (bid != "unknown") using (RegistryKey s = Registry.LocalMachine.CreateSubKey(StateKey)) s.SetValue("ArmedBoot", bid);
             return 0;
         }
         return 1;
@@ -381,9 +382,13 @@ internal static class Setup
     // Identifies the current boot (LastBootUpTime, rounded to the minute to absorb clock jitter).
     static string BootId()
     {
-        using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem"))
-            foreach (ManagementObject o in q.Get())
-                return ManagementDateTimeConverter.ToDateTime((string)o["LastBootUpTime"]).ToUniversalTime().ToString("yyyyMMddHHmm");
+        try
+        {
+            using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem"))
+                foreach (ManagementObject o in q.Get())
+                    return ManagementDateTimeConverter.ToDateTime((string)o["LastBootUpTime"]).ToUniversalTime().ToString("yyyyMMddHHmm");
+        }
+        catch { }
         return "unknown";
     }
 
