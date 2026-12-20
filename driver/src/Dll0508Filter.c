@@ -664,6 +664,8 @@ Dll0508Filter_EvtDeviceAdd(
         }
 #if DLL0508_ENABLE_TRANSFORM
         ctx->ScrollStep = DLL0508_DEFAULT_SCROLL_STEP;
+        ctx->PointerScale = DLL0508_DEFAULT_POINTER_SCALE;
+        ctx->TapEnabled = (DLL0508_DEFAULT_TAP_ENABLED != 0) ? TRUE : FALSE;
 #endif
 #if DLL0508_ENABLE_PROBE
         /* Bring-up work item exists; the arm itself is read (and
@@ -915,6 +917,11 @@ Dll0508Filter_EvtDeviceD0Exit(
         ctx->MultiPending = FALSE;
         ctx->PositionValid = FALSE;
         ctx->ScrollActive = FALSE;
+        ctx->MoveAccumX = 0;
+        ctx->MoveAccumY = 0;
+        ctx->TouchActive = FALSE;
+        ctx->ScrollAccumX = 0;
+        ctx->ScrollAccumY = 0;
         /* Clean exit: allow the next boot to re-initialize. A bugcheck
          * skips this callback, leaving 1/2 behind as the brake. */
         if (Dll0508Filter_ReadULongValue(ctx,
@@ -1020,14 +1027,85 @@ Dll0508Filter_QueueInput(
 }
 
 /*
+ * Emit a synthetic tap click: 1 finger -> left, 2 -> right, 3 -> middle.
+ * Down and up are queued as separate packets because mouclass expects a
+ * complete button transition per MOUSE_INPUT_DATA.
+ */
+static VOID
+Dll0508Filter_QueueTapClick(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PMOUSE_INPUT_DATA CurrentInput,
+    _In_ ULONG Fingers
+    )
+{
+    USHORT downFlag;
+    USHORT upFlag;
+
+    if (!Ctx->TapEnabled) {
+        return;
+    }
+    switch (Fingers) {
+    case 1:
+        downFlag = MOUSE_LEFT_BUTTON_DOWN;
+        upFlag = MOUSE_LEFT_BUTTON_UP;
+        break;
+    case 2:
+        downFlag = MOUSE_RIGHT_BUTTON_DOWN;
+        upFlag = MOUSE_RIGHT_BUTTON_UP;
+        break;
+    case 3:
+        downFlag = MOUSE_MIDDLE_BUTTON_DOWN;
+        upFlag = MOUSE_MIDDLE_BUTTON_UP;
+        break;
+    default:
+        return;
+    }
+    Dll0508Filter_QueueInput(Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
+                             downFlag, 0, 0, 0);
+    Dll0508Filter_QueueInput(Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
+                             upFlag, 0, 0, 0);
+}
+
+/* Divide raw ALPS counts by PointerScale, preserving the sub-count
+ * remainder across packets so slow movement is not lost. */
+static LONG
+Dll0508Filter_ScaleDelta(
+    _In_ ULONG Scale,
+    _In_ LONG Delta,
+    _Inout_ LONG *Accum
+    )
+{
+    LONG total;
+    LONG out;
+
+    if (Scale <= 1) {
+        *Accum = 0;
+        return Delta;
+    }
+    total = *Accum + Delta;
+    out = total / (LONG)Scale;
+    *Accum = total - out * (LONG)Scale;
+    return out;
+}
+
+/*
  * Report one decoded v3 position packet. fingers >= 2 comes from a
  * following bitmap packet (semi-MT): cursor motion is suppressed and
  * finger movement becomes wheel events (step accumulators, one
  * WHEEL_DELTA per ScrollStep counts of pad travel). Single finger:
- * relative deltas. ALPS y grows downward from the pad top (same
+ * scaled relative deltas. ALPS y grows downward from the pad top (same
  * orientation as Windows relative LastY, positive down), so deltas
  * are taken directly; dyUp below is only used for wheel direction
  * (fingers toward the pad top = scroll up = positive wheel data).
+ *
+ * Wheel events must put MOUSE_WHEEL / MOUSE_HWHEEL in ButtonFlags and
+ * the signed delta in ButtonData; putting them in Flags is silently
+ * dropped by mouclass.
+ *
+ * Touch-state tracking also recognizes taps: 1 finger -> left click,
+ * 2 fingers -> right click, 3 fingers -> middle click, as long as the
+ * contact stays under the movement/time thresholds and no physical
+ * button was pressed.
  */
 static VOID
 Dll0508Filter_ReportPosition(
@@ -1042,6 +1120,17 @@ Dll0508Filter_ReportPosition(
                             (Pos->button_middle ? 0x04 : 0));
     UCHAR changed = (UCHAR)(buttons ^ Ctx->PrevButtons);
     USHORT buttonFlags = 0;
+    ULONG effectiveFingers;
+    BOOLEAN contact;
+    ULONGLONG now;
+    BOOLEAN tapPending = FALSE;
+    ULONG tapFingers = 0;
+
+    /* Linux v3 quirk: real releases report x=y=z=0; a z=0 packet with
+     * nonzero x/y is a fluke mid-stream and is ignored entirely. */
+    if (Pos->x != 0 && Pos->y != 0 && Pos->z == 0) {
+        return;
+    }
 
     if (changed & 0x01) {
         buttonFlags |= (buttons & 0x01)
@@ -1056,9 +1145,63 @@ Dll0508Filter_ReportPosition(
             ? MOUSE_MIDDLE_BUTTON_DOWN : MOUSE_MIDDLE_BUTTON_UP;
     }
 
-    if (Fingers >= 2) {
+    effectiveFingers = (Fingers >= 2) ? (ULONG)Fingers : 1;
+    contact = (Pos->z != 0) ? TRUE : FALSE;
+    now = KeQueryInterruptTime();
+
+    if (contact) {
+        if (!Ctx->TouchActive) {
+            Ctx->TouchActive = TRUE;
+            Ctx->TouchMaxFingers = effectiveFingers;
+            Ctx->TouchStartX = (LONG)Pos->x;
+            Ctx->TouchStartY = (LONG)Pos->y;
+            Ctx->TouchStartTicks = now;
+            Ctx->TouchMoved = FALSE;
+            Ctx->TouchExpired = FALSE;
+            Ctx->TouchButtonSeen = (buttons != 0) ? TRUE : FALSE;
+        } else {
+            LONG moveX;
+            LONG moveY;
+
+            if (effectiveFingers > Ctx->TouchMaxFingers) {
+                Ctx->TouchMaxFingers = effectiveFingers;
+            }
+            if (buttons != 0) {
+                Ctx->TouchButtonSeen = TRUE;
+            }
+            moveX = (LONG)Pos->x - Ctx->TouchStartX;
+            if (moveX < 0) {
+                moveX = -moveX;
+            }
+            moveY = (LONG)Pos->y - Ctx->TouchStartY;
+            if (moveY < 0) {
+                moveY = -moveY;
+            }
+            if (moveX > DLL0508_TAP_MOVE_MAX ||
+                moveY > DLL0508_TAP_MOVE_MAX) {
+                Ctx->TouchMoved = TRUE;
+            }
+            if (now - Ctx->TouchStartTicks > DLL0508_TAP_MAX_TICKS) {
+                Ctx->TouchExpired = TRUE;
+            }
+        }
+    } else if (Ctx->TouchActive) {
+        if (now - Ctx->TouchStartTicks > DLL0508_TAP_MAX_TICKS) {
+            Ctx->TouchExpired = TRUE;
+        }
+        if (Ctx->TapEnabled && !Ctx->TouchMoved && !Ctx->TouchExpired &&
+            !Ctx->TouchButtonSeen && buttons == 0) {
+            tapPending = TRUE;
+            tapFingers = Ctx->TouchMaxFingers;
+        }
+        Ctx->TouchActive = FALSE;
+    }
+
+    if (Fingers >= 2 && contact) {
         /* No cursor resync jump when dropping back to one finger. */
         Ctx->PositionValid = FALSE;
+        Ctx->MoveAccumX = 0;
+        Ctx->MoveAccumY = 0;
         if (!Ctx->ScrollActive) {
             Ctx->ScrollActive = TRUE;
             Ctx->ScrollLastX = (LONG)Pos->x;
@@ -1069,6 +1212,7 @@ Dll0508Filter_ReportPosition(
                 Dll0508Filter_QueueInput(Ctx, CurrentInput,
                                          MOUSE_MOVE_RELATIVE,
                                          buttonFlags, 0, 0, 0);
+                buttonFlags = 0;
             }
         } else {
             LONG dx = (LONG)Pos->x - Ctx->ScrollLastX;
@@ -1107,24 +1251,27 @@ Dll0508Filter_ReportPosition(
             }
             if (wheelY != 0) {
                 Dll0508Filter_QueueInput(
-                    Ctx, CurrentInput, MOUSE_MOVE_RELATIVE, buttonFlags,
+                    Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
+                    (USHORT)(buttonFlags | MOUSE_WHEEL),
                     (USHORT)(wheelY * DLL0508_WHEEL_DELTA), 0, 0);
                 InterlockedIncrement(&Ctx->WheelEvents);
+                Ctx->TouchMoved = TRUE;
                 buttonFlags = 0;
             }
             if (wheelX != 0) {
                 Dll0508Filter_QueueInput(
-                    Ctx, CurrentInput,
-                    (USHORT)(MOUSE_MOVE_RELATIVE | MOUSE_HWHEEL),
-                    buttonFlags,
+                    Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
+                    (USHORT)(buttonFlags | MOUSE_HWHEEL),
                     (USHORT)(wheelX * DLL0508_WHEEL_DELTA), 0, 0);
                 InterlockedIncrement(&Ctx->WheelEvents);
+                Ctx->TouchMoved = TRUE;
                 buttonFlags = 0;
             }
             if (buttonFlags != 0) {
                 Dll0508Filter_QueueInput(Ctx, CurrentInput,
                                          MOUSE_MOVE_RELATIVE,
                                          buttonFlags, 0, 0, 0);
+                buttonFlags = 0;
             }
         }
     } else {
@@ -1134,10 +1281,13 @@ Dll0508Filter_ReportPosition(
         if (Pos->z == 0) {
             /* Lift: resync so the next touch does not jump. */
             Ctx->PositionValid = FALSE;
+            Ctx->MoveAccumX = 0;
+            Ctx->MoveAccumY = 0;
             if (buttonFlags != 0) {
                 Dll0508Filter_QueueInput(Ctx, CurrentInput,
                                          MOUSE_MOVE_RELATIVE,
                                          buttonFlags, 0, 0, 0);
+                buttonFlags = 0;
             }
         } else {
             LONG dx = 0;
@@ -1146,12 +1296,36 @@ Dll0508Filter_ReportPosition(
             if (Ctx->PositionValid) {
                 dx = (LONG)Pos->x - Ctx->PrevX;
                 dy = (LONG)Pos->y - Ctx->PrevY;
+            } else {
+                Ctx->MoveAccumX = 0;
+                Ctx->MoveAccumY = 0;
             }
-            Dll0508Filter_QueueInput(Ctx, CurrentInput,
-                                     MOUSE_MOVE_RELATIVE,
-                                     buttonFlags, 0, dx, dy);
+            if (dx != 0 || dy != 0) {
+                ULONG scale = (Ctx->PointerScale != 0)
+                    ? Ctx->PointerScale : 1;
+                LONG moveX = Dll0508Filter_ScaleDelta(
+                    scale, dx, &Ctx->MoveAccumX);
+                LONG moveY = Dll0508Filter_ScaleDelta(
+                    scale, dy, &Ctx->MoveAccumY);
+
+                if (moveX != 0 || moveY != 0 || buttonFlags != 0) {
+                    Dll0508Filter_QueueInput(Ctx, CurrentInput,
+                                             MOUSE_MOVE_RELATIVE,
+                                             buttonFlags, 0, moveX, moveY);
+                    buttonFlags = 0;
+                }
+            } else if (buttonFlags != 0) {
+                Dll0508Filter_QueueInput(Ctx, CurrentInput,
+                                         MOUSE_MOVE_RELATIVE,
+                                         buttonFlags, 0, 0, 0);
+                buttonFlags = 0;
+            }
             Ctx->PositionValid = TRUE;
         }
+    }
+
+    if (tapPending) {
+        Dll0508Filter_QueueTapClick(Ctx, CurrentInput, tapFingers);
     }
 
     Ctx->PrevX = (LONG)Pos->x;
@@ -1717,6 +1891,8 @@ Dll0508Filter_BringupMain(
     ULONG transformStatus = DLL0508_STATUS_IDLE;
     ULONG scrollStep = DLL0508_DEFAULT_SCROLL_STEP;
     ULONG scrollFlags = 0;
+    ULONG pointerScale = DLL0508_DEFAULT_POINTER_SCALE;
+    ULONG tapEnabled = DLL0508_DEFAULT_TAP_ENABLED;
 #endif
 
     DLL0508_DBG(("Dll0508Filter: bring-up start\n"));
@@ -1763,14 +1939,28 @@ Dll0508Filter_BringupMain(
                                        &scrollStep);
     (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_SCROLL_FLAGS_VALUE,
                                        0, &scrollFlags);
+    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_POINTER_SCALE_VALUE,
+                                       DLL0508_DEFAULT_POINTER_SCALE,
+                                       &pointerScale);
+    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_TAP_ENABLED_VALUE,
+                                       DLL0508_DEFAULT_TAP_ENABLED,
+                                       &tapEnabled);
     if (scrollStep < 5) {
         scrollStep = 5;
     }
     if (scrollStep > 500) {
         scrollStep = 500;
     }
+    if (pointerScale < 1) {
+        pointerScale = 1;
+    }
+    if (pointerScale > 16) {
+        pointerScale = 16;
+    }
     ctx->ScrollStep = scrollStep;
     ctx->ScrollFlags = scrollFlags;
+    ctx->PointerScale = pointerScale;
+    ctx->TapEnabled = (tapEnabled != 0) ? TRUE : FALSE;
 
     /* Manual trigger only: without the one-shot arm this run is a
      * no-op. The arm was read+cleared+flushed above, before commands. */
@@ -1979,6 +2169,16 @@ Dll0508Filter_BringupMain(
             ctx->PrevY = 0;
             ctx->PrevButtons = 0;
             ctx->PositionValid = FALSE;
+            ctx->MoveAccumX = 0;
+            ctx->MoveAccumY = 0;
+            ctx->TouchActive = FALSE;
+            ctx->TouchMaxFingers = 0;
+            ctx->TouchStartX = 0;
+            ctx->TouchStartY = 0;
+            ctx->TouchStartTicks = 0;
+            ctx->TouchMoved = FALSE;
+            ctx->TouchExpired = FALSE;
+            ctx->TouchButtonSeen = FALSE;
             ctx->MultiPending = FALSE;
             ctx->FingerCount = 0;
             ctx->ScrollActive = FALSE;

@@ -24,7 +24,13 @@
     Also enable the v3 register-init + transform (gestures). Without
     it, only identification runs and results are reported.
 #>
-param([switch]$Full)
+param(
+    [switch]$Full,
+    [int]$PointerScale = -1,
+    [int]$ScrollStep = -1,
+    [int]$ScrollFlags = -1,
+    [int]$TapEnabled = -1
+)
 
 $ErrorActionPreference = 'Continue'
 $mech = 'HKLM:\SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters'
@@ -68,9 +74,23 @@ New-ItemProperty -Path $mech -Name 'TransformStatus' -Value 0 -PropertyType DWor
 New-ItemProperty -Path $mech -Name 'EnableTransform' -Value ($(if ($Full) { 1 } else { 0 })) -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $mech -Name 'ProbeOnConnect' -Value 1 -PropertyType DWord -Force | Out-Null
 if (-not (Get-ItemProperty $mech -Name 'ScrollStep' -ErrorAction SilentlyContinue)) {
-    New-ItemProperty -Path $mech -Name 'ScrollStep' -Value 30 -PropertyType DWord -Force | Out-Null
+    New-ItemProperty -Path $mech -Name 'ScrollStep' -Value 80 -PropertyType DWord -Force | Out-Null
 }
-Write-Host "ARMED enableTransform=$(if ($Full) { 1 } else { 0 }) probeOnConnect=1 transformStatus=0"
+if (-not (Get-ItemProperty $mech -Name 'PointerScale' -ErrorAction SilentlyContinue)) {
+    New-ItemProperty -Path $mech -Name 'PointerScale' -Value 4 -PropertyType DWord -Force | Out-Null
+}
+if (-not (Get-ItemProperty $mech -Name 'TapEnabled' -ErrorAction SilentlyContinue)) {
+    New-ItemProperty -Path $mech -Name 'TapEnabled' -Value 1 -PropertyType DWord -Force | Out-Null
+}
+if (-not (Get-ItemProperty $mech -Name 'ScrollFlags' -ErrorAction SilentlyContinue)) {
+    New-ItemProperty -Path $mech -Name 'ScrollFlags' -Value 0 -PropertyType DWord -Force | Out-Null
+}
+if ($PointerScale -ge 0) { New-ItemProperty -Path $mech -Name 'PointerScale' -Value $PointerScale -PropertyType DWord -Force | Out-Null }
+if ($ScrollStep -ge 0) { New-ItemProperty -Path $mech -Name 'ScrollStep' -Value $ScrollStep -PropertyType DWord -Force | Out-Null }
+if ($ScrollFlags -ge 0) { New-ItemProperty -Path $mech -Name 'ScrollFlags' -Value $ScrollFlags -PropertyType DWord -Force | Out-Null }
+if ($TapEnabled -ge 0) { New-ItemProperty -Path $mech -Name 'TapEnabled' -Value $TapEnabled -PropertyType DWord -Force | Out-Null }
+$sv = Get-ItemProperty $mech
+Write-Host "ARMED enableTransform=$(if ($Full) { 1 } else { 0 }) probeOnConnect=1 transformStatus=0 pointerScale=$($sv.PointerScale) scrollStep=$($sv.ScrollStep) scrollFlags=$($sv.ScrollFlags) tapEnabled=$($sv.TapEnabled)"
 
 Write-Host '--- firing device-interface IOCTL ---'
 $cs = @'
@@ -122,7 +142,7 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 $v = Get-ItemProperty $mech -ErrorAction SilentlyContinue
 if ($v) {
-    'Dll0508ProbeStage','Dll0508ProbeStatus','Dll0508TransformState','TransformStatus','Dll0508ProbeClass','Dll0508ProbeResult','Dll0508ProbeE6','Dll0508ProbeE7','Dll0508ProbeEC','Dll0508ProbeE6Valid','ProbeOnConnect' | ForEach-Object {
+    'Dll0508ProbeStage','Dll0508ProbeStatus','Dll0508TransformState','TransformStatus','Dll0508ProbeClass','Dll0508ProbeResult','Dll0508ProbeE6','Dll0508ProbeE7','Dll0508ProbeEC','Dll0508ProbeE6Valid','ProbeOnConnect','PointerScale','ScrollStep','ScrollFlags','TapEnabled' | ForEach-Object {
         if ($null -ne $v.$_) { "$_=$($v.$_)" }
     }
     Write-Host '--- history (slot order may interleave across incarnations; @N = seconds since boot) ---'
@@ -131,4 +151,4 @@ if ($v) {
         "SEND_FAIL stage=$($v.Dll0508SendFailStage) status=0x{0:X8} cmd=0x{1:X2} ackBefore=$($v.Dll0508SendAckBefore) ackAfter=$($v.Dll0508SendAckAfter)" -f ([uint32]$v.Dll0508SendFailStatus), ([uint32]$v.Dll0508SendFailCmd)
     }
 }
-Write-Host 'NEXT=If state=active: test 1-finger move/click, then 2-finger scroll. If failed/braked: read history stages above before retrying.'
+Write-Host 'NEXT=If state=active: test 1-finger move/click, 2-finger scroll, 1-finger tap (left), 2-finger tap (right), 3-finger tap (middle). Tune with -PointerScale/-ScrollStep/-ScrollFlags/-TapEnabled (retrigger -Full).'

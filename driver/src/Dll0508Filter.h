@@ -78,6 +78,8 @@
 #define DLL0508_TRANSFORM_STATUS_VALUE L"TransformStatus"
 #define DLL0508_SCROLL_STEP_VALUE L"ScrollStep"
 #define DLL0508_SCROLL_FLAGS_VALUE L"ScrollFlags"
+#define DLL0508_POINTER_SCALE_VALUE L"PointerScale"
+#define DLL0508_TAP_ENABLED_VALUE L"TapEnabled"
 
 /* TransformStatus is a boot-loop brake:
  *   0 = clean / init allowed
@@ -90,8 +92,13 @@
 #define DLL0508_STATUS_ATTEMPT 1u
 #define DLL0508_STATUS_ACTIVE 2u
 
-#define DLL0508_DEFAULT_SCROLL_STEP 30u
+#define DLL0508_DEFAULT_SCROLL_STEP 80u
+#define DLL0508_DEFAULT_POINTER_SCALE 4u
+#define DLL0508_DEFAULT_TAP_ENABLED 1u
 #define DLL0508_WHEEL_DELTA 120
+/* Tap recognition thresholds (raw ALPS counts / 100 ns ticks). */
+#define DLL0508_TAP_MAX_TICKS (300ULL * 10000ULL) /* 300 ms */
+#define DLL0508_TAP_MOVE_MAX 60L                  /* ~2 mm */
 
 #if DBG
 #define DLL0508_DBG(_x_) DbgPrint _x_
@@ -175,6 +182,8 @@ typedef struct _DLL0508_FILTER_CONTEXT {
 
     ULONG ScrollStep;
     ULONG ScrollFlags;         /* bit0 invert vertical, bit1 invert horizontal */
+    ULONG PointerScale;        /* raw counts divisor for single-finger motion */
+    BOOLEAN TapEnabled;        /* 1-finger tap -> left click, 2-finger tap -> right */
 
     UCHAR Packet[6];
     ULONG PacketLen;
@@ -182,6 +191,20 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     LONG PrevY;
     UCHAR PrevButtons; /* bit0=left bit1=right bit2=middle */
     BOOLEAN PositionValid;
+
+    /* Sub-count motion remainder so PointerScale doesn't lose slow motion. */
+    LONG MoveAccumX;
+    LONG MoveAccumY;
+
+    /* Tap gesture tracking (single-, two-, three-finger tap). */
+    BOOLEAN TouchActive;
+    ULONG TouchMaxFingers;
+    LONG TouchStartX;
+    LONG TouchStartY;
+    ULONGLONG TouchStartTicks;
+    BOOLEAN TouchMoved;
+    BOOLEAN TouchExpired;
+    BOOLEAN TouchButtonSeen;
 
     /* A v3 position packet with byte4 bit6 set is followed by a bitmap
      * packet; buffer it so the bitmap's finger count applies to it. */
