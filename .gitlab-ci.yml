@@ -46,6 +46,9 @@ test-decoder:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH
 
+# NOTE: legacy job. The GitLab pipeline does not stage a catalog-signed package;
+# releases are built from the GitHub workflow (pkg-combined-test) and signed locally.
+# Pass -PkgDir to make-release.ps1 with a signed package directory to use this job.
 package-release:
   stage: package
   tags: ["$WINDOWS_RUNNER_TAG"]
