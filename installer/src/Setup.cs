@@ -176,9 +176,23 @@ internal static class Setup
         // 259 (ERROR_NO_MORE_ITEMS): this exact package is already installed and
         // up to date on the device - nothing changed, so leave the live state alone.
         bool unchanged = rc == 259;
+        if (unchanged)
+        {
+            // Only believe "up to date" if the device really runs our package at this version.
+            string cur = DeviceDriverVersion(devs[0]);
+            string stk = DeviceStack(devs[0]);
+            if (cur != version || stk.IndexOf("Dll0508Filter", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                Log("ERROR: pnputil said up-to-date but the device reports driver '" + cur + "' with stack '" + stk + "'; not our " + version + ".");
+                Log("Restart and run the installer again, or uninstall first.");
+                RestoreGates(prevEnable, prevProbe);
+                return 1;
+            }
+        }
         if (rc != 0 && rc != 3010 && !unchanged)
         {
             Log("ERROR: pnputil failed (" + rc + "). Driver NOT installed.");
+            RestoreGates(prevEnable, prevProbe);
             return rc;
         }
         bool reboot = rc == 3010;
@@ -230,7 +244,13 @@ internal static class Setup
         using (RegistryKey k = Registry.LocalMachine.CreateSubKey(StateKey))
             k.SetValue("Version", version);
 
-        if (autoArm) CreateArmTask(setupExe); else DeleteArmTask();
+        bool taskOk = autoArm ? CreateArmTask(setupExe) : DeleteArmTask();
+        if (!taskOk)
+        {
+            Log(autoArm
+                ? "WARNING: the boot task could not be created; activate manually after each restart (Start menu > Dell Touchpad > Activate touchpad filter)."
+                : "WARNING: an existing boot task could not be removed; remove '" + TaskName + "' in Task Scheduler if you don't want auto-activation.");
+        }
 
         Thread.Sleep(2000);
         Log("--- device state ---");
@@ -241,7 +261,7 @@ internal static class Setup
         if (unchanged)
         {
             Log("Installed settings app and shortcuts. No restart needed: open Start menu > Dell Touchpad > Touchpad Settings.");
-            return 0;
+            return taskOk ? 0 : 4;
         }
         // A filter on a live PS/2 stack only takes effect after a restart; always ask for one.
         {
@@ -280,7 +300,12 @@ internal static class Setup
             if (p == null) { Log("ABORT: driver Parameters key missing - driver not installed/loaded (restart after install?)."); return 1; }
             int status = ToInt(p.GetValue("TransformStatus"));
             string state = p.GetValue("Dll0508TransformState") as string;
-            if (status == 2 && state == "active") { Log("Already active (TransformStatus=2). Nothing to do."); return 0; }
+            // The registry values persist across boots (and across a crash), so they only
+            // prove activation if THIS boot's arm recorded them.
+            string bootId = BootId();
+            string armedBoot = null;
+            using (RegistryKey s = Registry.LocalMachine.OpenSubKey(StateKey)) { if (s != null) armedBoot = s.GetValue("ArmedBoot") as string; }
+            if (status == 2 && state == "active" && armedBoot == bootId) { Log("Already active in this boot (TransformStatus=2). Nothing to do."); return 0; }
             if (status != 0 && !resetBrake)
             {
                 Log("ABORT: boot-loop brake set (TransformStatus=" + status + "). A previous attempt may have crashed. Re-run '/arm /resetbrake' if you are sure.");
@@ -339,7 +364,21 @@ internal static class Setup
         }
         Log("Dll0508ProbeStage=" + stage + " TransformState=" + Registry.GetValue(ParamsKeyFull, "Dll0508TransformState", "?") + " TransformStatus=" + Registry.GetValue(ParamsKeyFull, "TransformStatus", "?"));
         Log("Device: " + DeviceStatusLine(devs[0]));
-        return stage == "transform-active" ? 0 : 1;
+        if (stage == "transform-active")
+        {
+            using (RegistryKey s = Registry.LocalMachine.CreateSubKey(StateKey)) s.SetValue("ArmedBoot", BootId());
+            return 0;
+        }
+        return 1;
+    }
+
+    // Identifies the current boot (LastBootUpTime, rounded to the minute to absorb clock jitter).
+    static string BootId()
+    {
+        using (ManagementObjectSearcher q = new ManagementObjectSearcher("SELECT LastBootUpTime FROM Win32_OperatingSystem"))
+            foreach (ManagementObject o in q.Get())
+                return ManagementDateTimeConverter.ToDateTime((string)o["LastBootUpTime"]).ToUniversalTime().ToString("yyyyMMddHHmm");
+        return "unknown";
     }
 
     // ----------------------------------------------------------- uninstall
@@ -355,10 +394,20 @@ internal static class Setup
 
         List<string> pkgs = OurDriverPackages();
         if (pkgs.Count == 0) Log("No Dll0508Filter driver package found (already removed?).");
+        bool deleteFailed = false;
         foreach (string oem in pkgs)
         {
             string o; int r = Run("pnputil.exe", "/delete-driver " + oem + " /uninstall /force", out o);
             Log("pnputil /delete-driver " + oem + " -> " + r + " " + o.Trim());
+            if (r != 0 && r != 3010) deleteFailed = true;   // 3010 = removed, reboot needed
+        }
+        if (deleteFailed)
+        {
+            // Keep the certificate trust, shortcuts, uninstall entry, staged package and
+            // app so the user can simply re-run the uninstall (or restore the restore point).
+            Log("ERROR: at least one driver package could not be removed. Nothing else was cleaned up;");
+            Log("re-run the uninstall after a restart, or use the System Restore point.");
+            return 1;
         }
         Thread.Sleep(3000);
 
@@ -403,7 +452,10 @@ internal static class Setup
         // Remove the install dir after this process (which may run from it) exits.
         if (Directory.Exists(InstallDir))
         {
-            ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c ping -n 4 127.0.0.1 >nul & rmdir /s /q \"" + InstallDir + "\"");
+            // Wait for THIS process (which may be running from InstallDir) to exit, then delete.
+            string cmd = "Wait-Process -Id " + Process.GetCurrentProcess().Id + " -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1; " +
+                         "Remove-Item -LiteralPath '" + InstallDir.Replace("'", "''") + "' -Recurse -Force -ErrorAction SilentlyContinue";
+            ProcessStartInfo psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"" + cmd + "\"");
             psi.CreateNoWindow = true; psi.UseShellExecute = false;
             Process.Start(psi);
         }
@@ -611,7 +663,24 @@ internal static class Setup
 
     // Boot task: runs "Setup.exe /arm /auto /quiet" as SYSTEM, 3 minutes after
     // startup, also on battery (schtasks' command line defaults would block that).
-    static void CreateArmTask(string setupExe)
+    static void RestoreGates(object prevEnable, object prevProbe)
+    {
+        using (RegistryKey p = Registry.LocalMachine.OpenSubKey(ParamsKey, true))
+        {
+            if (p == null) return;
+            if (prevEnable != null) p.SetValue("EnableTransform", prevEnable, RegistryValueKind.DWord);
+            if (prevProbe != null) p.SetValue("ProbeOnConnect", prevProbe, RegistryValueKind.DWord);
+        }
+    }
+
+    static string DeviceDriverVersion(string id)
+    {
+        string o;
+        Run("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"(Get-PnpDeviceProperty -InstanceId '" + id.Replace("'", "''") + "' -KeyName DEVPKEY_Device_DriverVersion -ErrorAction SilentlyContinue).Data\"", out o);
+        return o.Trim();
+    }
+
+    static bool CreateArmTask(string setupExe)
     {
         string xml =
             "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
@@ -628,12 +697,17 @@ internal static class Setup
         File.WriteAllText(xmlPath, xml, Encoding.Unicode);
         string o; int r = Run("schtasks.exe", "/Create /F /TN \"" + TaskName + "\" /XML \"" + xmlPath + "\"", out o);
         Log("Boot task '" + TaskName + "' -> " + r + " " + o.Trim());
+        return r == 0;
     }
 
-    static void DeleteArmTask()
+    // True when the task is gone afterwards (it was absent, or deleted).
+    static bool DeleteArmTask()
     {
-        string o; int r = Run("schtasks.exe", "/Delete /F /TN \"" + TaskName + "\"", out o);
-        Log("Boot task delete -> " + r);
+        string o;
+        if (Run("schtasks.exe", "/Query /TN \"" + TaskName + "\"", out o) != 0) { Log("Boot task not present."); return true; }
+        int r = Run("schtasks.exe", "/Delete /F /TN \"" + TaskName + "\"", out o);
+        Log("Boot task delete -> " + r + " " + o.Trim());
+        return r == 0;
     }
 
     // ---- control-device IOCTL ----

@@ -37,6 +37,8 @@ foreach ($f in 'Dll0508Filter.sys', 'Dll0508Filter.cat') {
 $ver = ([regex]::Match((Get-Content (Join-Path $PkgDir 'Dll0508Filter.inf') -Raw), 'DriverVer\s*=\s*[^,]+,\s*(\d+\.\d+\.\d+\.\d+)')).Groups[1].Value
 if (-not $ver) { throw 'Could not read DriverVer from the INF.' }
 if (-not $Out) { $Out = Join-Path $root "release\Dell0508-Touchpad-Setup-$ver.exe" }
+if (-not [IO.Path]::IsPathRooted($Out)) { $Out = Join-Path (Get-Location).Path $Out }
+$Out = [IO.Path]::GetFullPath($Out)
 New-Item -ItemType Directory -Force -Path (Split-Path $Out -Parent) | Out-Null
 
 $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
