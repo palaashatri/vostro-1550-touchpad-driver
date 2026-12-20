@@ -155,6 +155,35 @@ Dll0508Filter_ClearCurrentCtx(_In_ PDLL0508_FILTER_CONTEXT Ctx)
 #endif
 #endif
 
+/* Control-device setup diagnostic (INIT safe): records the last step
+ * reached and its NTSTATUS in the service Parameters key, readable
+ * after boot. Best-effort; never affects DriverEntry's return. */
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+static VOID
+Dll0508Filter_RecordControlSetup(
+    _In_ WDFDRIVER Driver,
+    _In_ ULONG Step,
+    _In_ NTSTATUS Status
+    )
+{
+    WDFKEY key = NULL;
+    UNICODE_STRING name;
+
+    if (Driver == NULL) {
+        return;
+    }
+    if (!NT_SUCCESS(WdfDriverOpenParametersRegistryKey(
+            Driver, KEY_SET_VALUE, WDF_NO_OBJECT_ATTRIBUTES, &key))) {
+        return;
+    }
+    RtlInitUnicodeString(&name, L"Dll0508ControlStep");
+    (void)WdfRegistryAssignULong(key, &name, Step);
+    RtlInitUnicodeString(&name, L"Dll0508ControlStatus");
+    (void)WdfRegistryAssignULong(key, &name, (ULONG)Status);
+    WdfRegistryClose(key);
+}
+#endif
+
 NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
@@ -178,10 +207,18 @@ DriverEntry(
     }
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
-    /* Manual bring-up trigger: control device \\.\Dll0508Bringup with a
-     * default sequential queue. Admin-only SDDL (SYSTEM + Builtin
-     * Administrators, GENERIC_ALL). Never fails DriverEntry; if this
-     * fails only the user-mode trigger is lost (no boot-time sends). */
+    /* Manual bring-up trigger: control device \\.\Dll0508Bringup.
+     * A control device is required because a PnP device interface
+     * resolves to the TOP of the device stack (mouclass), which rejects
+     * unknown IOCTLs before they can reach this filter. Control-device
+     * rules (see "Using Control Device Objects"):
+     *  - only allowed init methods: AssignName (NOT SetDeviceType);
+     *  - WdfDeviceCreateSymbolicLink requires a device name, so call
+     *    WdfDeviceInitAssignName first or link creation is rejected;
+     *  - default queue + symlink, then WdfControlFinishInitializing
+     *    (the framework delivers no I/O before that call).
+     * Never fails DriverEntry; if setup fails only the user-mode
+     * trigger is lost (still zero boot-time sends). */
     {
         PWDFDEVICE_INIT controlInit;
         WDFDEVICE controlDevice;
@@ -190,39 +227,50 @@ DriverEntry(
         DECLARE_CONST_UNICODE_STRING(
             sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
         DECLARE_CONST_UNICODE_STRING(
+            ntDeviceName, L"\\Device\\Dll0508Bringup");
+        DECLARE_CONST_UNICODE_STRING(
             symlink, L"\\DosDevices\\Dll0508Bringup");
 
         controlInit = WdfControlDeviceInitAllocate(g_DriverHandle, &sddl);
         if (controlInit == NULL) {
-            DLL0508_DBG(("Dll0508Filter: control init alloc failed\n"));
+            Dll0508Filter_RecordControlSetup(g_DriverHandle, 1,
+                                             STATUS_INSUFFICIENT_RESOURCES);
         } else {
-            WdfDeviceInitSetDeviceType(controlInit, FILE_DEVICE_UNKNOWN);
-            controlStatus = WdfDeviceCreate(&controlInit,
-                                            WDF_NO_OBJECT_ATTRIBUTES,
-                                            &controlDevice);
+            controlStatus = WdfDeviceInitAssignName(controlInit,
+                                                    &ntDeviceName);
+            Dll0508Filter_RecordControlSetup(g_DriverHandle, 2, controlStatus);
             if (!NT_SUCCESS(controlStatus)) {
                 WdfDeviceInitFree(controlInit);
-                DLL0508_DBG(("Dll0508Filter: control device create failed 0x%x\n",
-                             controlStatus));
             } else {
-                controlStatus = WdfDeviceCreateSymbolicLink(controlDevice,
-                                                            &symlink);
+                controlStatus = WdfDeviceCreate(&controlInit,
+                                                WDF_NO_OBJECT_ATTRIBUTES,
+                                                &controlDevice);
+                Dll0508Filter_RecordControlSetup(g_DriverHandle, 3,
+                                                 controlStatus);
                 if (!NT_SUCCESS(controlStatus)) {
-                    DLL0508_DBG(("Dll0508Filter: control symlink failed 0x%x\n",
-                                 controlStatus));
+                    WdfDeviceInitFree(controlInit);
                 } else {
-                    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
-                        &controlQueueConfig, WdfIoQueueDispatchSequential);
-                    controlQueueConfig.EvtIoDeviceControl =
-                        Dll0508Filter_EvtControlDeviceIoControl;
-                    controlStatus = WdfIoQueueCreate(
-                        controlDevice,
-                        &controlQueueConfig,
-                        WDF_NO_OBJECT_ATTRIBUTES,
-                        WDF_NO_HANDLE);
-                    if (!NT_SUCCESS(controlStatus)) {
-                        DLL0508_DBG(("Dll0508Filter: control queue failed 0x%x\n",
-                                     controlStatus));
+                    controlStatus = WdfDeviceCreateSymbolicLink(controlDevice,
+                                                                &symlink);
+                    Dll0508Filter_RecordControlSetup(g_DriverHandle, 4,
+                                                     controlStatus);
+                    if (NT_SUCCESS(controlStatus)) {
+                        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
+                            &controlQueueConfig, WdfIoQueueDispatchSequential);
+                        controlQueueConfig.EvtIoDeviceControl =
+                            Dll0508Filter_EvtControlDeviceIoControl;
+                        controlStatus = WdfIoQueueCreate(
+                            controlDevice,
+                            &controlQueueConfig,
+                            WDF_NO_OBJECT_ATTRIBUTES,
+                            WDF_NO_HANDLE);
+                        Dll0508Filter_RecordControlSetup(g_DriverHandle, 5,
+                                                         controlStatus);
+                    }
+                    WdfControlFinishInitializing(controlDevice);
+                    if (NT_SUCCESS(controlStatus)) {
+                        Dll0508Filter_RecordControlSetup(g_DriverHandle, 6,
+                                                         STATUS_SUCCESS);
                     }
                 }
             }
