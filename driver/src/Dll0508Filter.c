@@ -247,7 +247,14 @@ Dll0508Filter_CreateControlDevice(_In_ WDFDRIVER Driver)
                     Dll0508Filter_RecordControlSetup(Driver, 5,
                                                      controlStatus);
                 }
-                WdfControlFinishInitializing(controlDevice);
+                if (!NT_SUCCESS(controlStatus)) {
+                    /* Partially built (link or queue failed): delete it so
+                     * a later EvtDeviceAdd can retry under the same name
+                     * instead of colliding with a half-made object. */
+                    WdfObjectDelete(controlDevice);
+                } else {
+                    WdfControlFinishInitializing(controlDevice);
+                }
                 if (NT_SUCCESS(controlStatus)) {
                     (void)InterlockedExchangePointer(
                         (PVOID volatile *)&g_ControlDevice, controlDevice);
@@ -2229,6 +2236,7 @@ Dll0508Filter_BringupMain(
 #if DLL0508_ENABLE_TRANSFORM
     BOOLEAN enableTransform = FALSE;
     BOOLEAN statusArmed = FALSE;
+    LONG wasActive = 0;
     ULONG transformStatus = DLL0508_STATUS_IDLE;
 #endif
 
@@ -2312,7 +2320,7 @@ Dll0508Filter_BringupMain(
     /* A retrigger while the transform is live must hand command/ACK
      * traffic back to i8042prt's normal path for the duration of the
      * run; the transform is re-armed only after a successful init. */
-    InterlockedExchange(&ctx->TransformActive, 0);
+    wasActive = InterlockedExchange(&ctx->TransformActive, 0);
     ctx->PacketLen = 0;
     ctx->MultiPending = FALSE;
 #endif
@@ -2329,6 +2337,11 @@ Dll0508Filter_BringupMain(
         if (!f5Ok) {
             (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
 #if DLL0508_ENABLE_TRANSFORM
+            /* Nothing was changed on the pad: if it was transforming,
+             * keep it that way (hardware and decoder stay matched). */
+            if (wasActive && !ctx->StopInit) {
+                InterlockedExchange(&ctx->TransformActive, 1);
+            }
             (void)Dll0508Filter_ProbeWriteValue(ctx,
                                                 L"Dll0508TransformState",
                                                 L"f5-failed");
@@ -2510,6 +2523,18 @@ Dll0508Filter_BringupMain(
         if (initOk) {
             (void)Dll0508Filter_WriteULongValue(
                 ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_ACTIVE);
+            if (ctx->StopInit) {
+                /* D0Exit landed between the check above and the ACTIVE
+                 * write: it saw ATTEMPT and left it. Reconcile now so a
+                 * clean power-down does not leave a stale ACTIVE brake. */
+                InterlockedExchange(&ctx->TransformActive, 0);
+                (void)Dll0508Filter_WriteULongValue(
+                    ctx, DLL0508_TRANSFORM_STATUS_VALUE,
+                    DLL0508_STATUS_IDLE);
+                Dll0508Filter_ProbeStage(ctx, L"wi-stopped-mid-init",
+                                         STATUS_UNSUCCESSFUL);
+                return;
+            }
             Dll0508Filter_ProbeStage(ctx, L"transform-active",
                                      STATUS_SUCCESS);
             (void)Dll0508Filter_ProbeWriteValue(ctx,
@@ -2528,7 +2553,7 @@ Dll0508Filter_BringupMain(
             if (inCmdMode) {
                 (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
             }
-            if (statusArmed) {
+            if (statusArmed || wasActive) {
                 /* Register writes may already have put the pad in
                  * absolute mode: a full reset (FF -> FA AA 00) is the
                  * only way back to stock PS/2 streaming. */
@@ -2555,6 +2580,19 @@ Dll0508Filter_BringupMain(
         if (inCmdMode) {
             (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
         }
+#if DLL0508_ENABLE_TRANSFORM
+        if (wasActive) {
+            /* The transform was live (pad in absolute mode) and this
+             * retrigger did not re-arm it: reset the pad to stock mode so
+             * hardware and packet parser stay matched. */
+            static const UCHAR resetCmd[] = { 0xFF };
+            UCHAR resetReply[2];
+
+            (void)Dll0508Filter_SendWithReplies(
+                ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
+                resetReply, sizeof(resetReply));
+        }
+#endif
         (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
     }
 

@@ -11,8 +11,8 @@ param([string]$Version = 'v0.1.0', [string]$PkgDir = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 # Combined probe+transform build (the one the settings app talks to),
-# staged and signed as described in docs\BUILD.md. Override with -PkgDir.
-$pkgSrc = if ($PkgDir) { $PkgDir } else { Join-Path $root 'tools\build-check\pkg-combined' }
+# staged by CI (pkg-combined-test, with catalog) and signed as in docs\BUILD.md. Override with -PkgDir.
+$pkgSrc = if ($PkgDir) { $PkgDir } else { Join-Path $root 'tools\build-check\pkg-combined-test' }
 $stage = Join-Path $root "release\staging-$Version"
 $zip = Join-Path $root "release\vostro-1550-touchpad-driver-$Version.zip"
 
