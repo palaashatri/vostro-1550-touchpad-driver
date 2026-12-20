@@ -1409,21 +1409,27 @@ Dll0508Filter_SendByteFireForget(
 {
     WDFMEMORY memory = NULL;
     WDFREQUEST request = NULL;
+    PVOID buffer = NULL;
     WDF_REQUEST_SEND_OPTIONS options;
     WDFIOTARGET target = WdfDeviceGetIoTarget(Ctx->DeviceHandle);
     NTSTATUS status;
 
+    /* WdfMemoryCreate(attributes, pool, tag, size, &Memory, &Buffer). */
     status = WdfMemoryCreate(WDF_NO_OBJECT_ATTRIBUTES,
                              NonPagedPool,
                              1,
-                             1,
-                             &Command,
-                             &memory);
+                             sizeof(Command),
+                             &memory,
+                             &buffer);
     if (!NT_SUCCESS(status)) {
         return FALSE;
     }
+    *(PUCHAR)buffer = Command;
+    /* Second argument is an optional WDFIOTARGET (NOT the WDFDEVICE -
+     * passing Ctx->DeviceHandle here was a wrong-type handle and
+     * bugchecked 0x10D(5) on the first manual trigger). */
     status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES,
-                              Ctx->DeviceHandle,
+                              target,
                               &request);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(memory);
