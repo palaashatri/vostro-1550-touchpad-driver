@@ -5,26 +5,27 @@ work**. Update this file at every status change (install, bring-up, physical
 test, rollback). Everything below was verified on the live machine unless
 marked as feedback or hypothesis.
 
-- **Last updated:** 2026-12-20 16:35 IST
+- **Last updated:** 2026-12-20 16:56 IST
 - **Repo:** `C:\Users\dellwithit\Documents\Default Project\dell-touchpad-driver`
-- **Branch / HEAD:** `feature/alps-v3-gestures` @ `d0a0eb1` (pushed to origin)
+- **Branch / HEAD:** `feature/alps-v3-gestures` @ `5ebbbdf` (pushed to origin)
 
 ---
 
-## 1. Live state snapshot (verified 2026-12-20 16:24 IST)
+## 1. Live state snapshot (verified 2026-12-20 16:56 IST)
 
 | Item | Value |
 |---|---|
 | Machine | Dell Vostro 1550, Windows 10 Enterprise LTSC 19044 x64 |
 | Session | Elevated (`ELEVATED=True`) via logon task `OpenCodeAutoStart-Elevated` (user `dellwithit`, RunLevel Highest) |
-| Boot | 2026-12-20 16:04:16 |
-| Device | `ACPI\DLL0508\4&2FABCE83&0`, Status `OK`, DriverVersion **`1.1.6.0`** |
+| Boot | 2026-12-20 16:40:45 |
+| Device | `ACPI\DLL0508\4&2FABCE83&0`, Status `OK`, DriverVersion **`1.1.7.0`** |
 | Stack | `\Driver\mouclass -> \Driver\Dll0508Filter -> \Driver\i8042prt -> \Driver\ACPI` |
 | Vendor fallback | `ApfiltrService` service present, Stopped / Manual; rollback script available |
 | Test signing | `testsigning Yes` (required for dev builds) |
-| Driver package | Published name `oem12.inf` (install log 16:03), INF `DriverVer=12/20/2026,1.1.6.0` |
-| SYS SHA256 | `ACCAF8542799B3E1C523C4D8DA2F514B9928B280E854DFF7720BF67275833E80` |
-| CI provenance | GitHub Actions run `50613784530` on `d0a0eb1`, artifact `dll0508filter-binaries` (test-signed locally with `CN=Dell0508Filter Test`, thumbprint `70BB34AF7FD61B8E116CD555737D03CA1EAFEA7C`, key in `Cert:\CurrentUser\My`; CAT verified against SYS+INF) |
+| Driver package | Published name `oem13.inf` (install log 16:39), INF `DriverVer=12/20/2026,1.1.7.0` |
+| SYS SHA256 | `3FBFE49A103ED343B140C19B4D8E53141F567555590547AD16B8418D5F88E1D3` (signed locally, 34,696 bytes) |
+| CI provenance | GitHub Actions run `50617188707` on `5ebbbdf`, artifact `dll0508filter-binaries` (test-signed locally with `CN=Dell0508Filter Test`, thumbprint `70BB34AF7FD61B8E116CD555737D03CA1EAFEA7C`; CAT verified against SYS+INF) |
+| Settings GUI | `tools\build-check\app\TouchpadSettings.exe` (34,304 bytes, built 16:36 from `app\src`, requireAdministrator manifest), smoke-tested 16:55 |
 
 ### Driver Parameters (`HKLM\SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters`)
 
@@ -33,10 +34,13 @@ marked as feedback or hypothesis.
 | `EnableTransform` | 1 | full v3 register-init + transform allowed on next manual trigger |
 | `ProbeOnConnect` | 0 | one-shot arm consumed; boot does nothing |
 | `TransformStatus` | `0x00000002` | ACTIVE (D0Exit clears to 0; boot-loop brake otherwise) |
-| `PointerScale` | 4 | single-finger raw counts divided by 4 (remainder accumulator) |
+| `PointerSpeed` | 25 | single-finger motion at 25 % of raw counts (remainder accumulator) |
+| `PointerAccel` | 40 | pointer gain ramps toward 100 % on fast movement |
 | `ScrollStep` | 80 | raw counts per wheel notch |
-| `ScrollFlags` | 0 | bit0 invert vertical, bit1 invert horizontal |
+| `ScrollFlags` | 0 | bit0 invert vertical, bit1 invert horizontal (natural scrolling) |
 | `TapEnabled` | 1 | 1F tap=left, 2F tap=right, 3F tap=middle |
+| `TapMoveMax` | 30 | max raw counts of travel still counted as a tap (~1.1 mm) |
+| `TapTimeMs` | 250 | max contact duration still counted as a tap |
 | `Dll0508ProbeClass` | `v3` | ALPS v3 "Pinnacle" (E7=`730264`, EC=`88079d`) |
 | `Dll0508ProbeStage` / `Result` | `transform-active` / `ok` | bring-up succeeded |
 | `Dll0508TransformState` | `active` | ISR transform consuming v3 packets |
@@ -44,20 +48,20 @@ marked as feedback or hypothesis.
 
 ### Bring-up event chain
 
-- 16:03 install 1.1.6.0 (restore point #23 created first, gates disarmed).
-- 16:04 reboot -> driver loaded inert (`TransformStatus=0`, `ProbeOnConnect=0`, `EnableTransform=0`).
-- 16:05 `tools\manual-bringup.ps1 -Full` -> restore point #24 -> `RESTORE_POINT=created`, `IOCTL_OK=True WIN32=0`,
+- 16:39 install 1.1.7.0 (restore point #25 created first, gates disarmed, `pnputil` exit 3010, published `oem13.inf`).
+- 16:40 reboot -> driver loaded inert (`TransformStatus=0`, `ProbeOnConnect=0`).
+- 16:54 `tools\manual-bringup.ps1 -Full` -> restore point #26 -> `RESTORE_POINT=created`, `IOCTL_OK=True WIN32=0`,
   terminal chain `wi-enter -> workitem-enter -> before-f5 -> after-f5 -> after-e6 -> after-e7 -> after-ec -> attempt-armed -> after-v3-regs -> transform-active`.
-- **Not tested since boot:** nothing pending in driver; 1.1.6.0 is live and active now.
+- **Not tested since bring-up:** 1.1.7.0 is live and active now; physical test pending (section 4).
 
 ### Stale artifacts - do NOT trust as current status
 
 - `tools\post-reboot-status.txt`, `tools\post-reboot-verify.log` (2026-12-16, 1.0.x era).
 - `tools\AFTER-REBOOT.md` (2026-12-16 instructions).
 - `tools\post-reboot-verify.ps1` is untracked and expects old hash/transform behavior.
-- `HKLM\SOFTWARE\Dell0508Filter\Settings` does not exist yet (app has never saved).
-  The app currently writes only that key; the driver reads only its service
-  `Parameters` key. **GUI changes do not reach the driver yet** (see section 5).
+- `HKLM\SOFTWARE\Dell0508Filter\Settings` may not exist until the app saves once.
+  Since 1.1.7.0 the app also writes the driver's live tunables to its service
+  `Parameters` key and reloads them via IOCTL `0x222004`.
 
 ---
 
@@ -66,7 +70,7 @@ marked as feedback or hypothesis.
 1. **System Restore point before every install, manual bring-up, or trigger.**
    Scripts bypass the frequency limit (`SystemRestorePointCreationFrequency=0`
    temporarily, restored afterwards) and **abort** if checkpoint creation
-   fails. Latest points: #23 before 1.1.6 install, #24 before full bring-up.
+   fails. Latest points: #25 before 1.1.7 install, #26 before full bring-up.
 2. **Install leaves the driver inert.** The installer writes `EnableTransform=0`,
    `ProbeOnConnect=0`, `TransformStatus=0` before `pnputil`; a reboot after
    install cannot send PS/2 commands or enter command mode by itself.
@@ -88,13 +92,13 @@ marked as feedback or hypothesis.
    only after identification + register init succeeded. Unknown protocol/
    failure path exits command mode, re-enables stock mode, leaves brake set.
 8. **CI-built binaries only.** Never install or test a local/pre-fix build.
-   Push -> GitHub Actions (commit `d0a0eb1`, run `50613784530`) -> download
+   Push -> GitHub Actions (commit `5ebbbdf`, run `50617188707`) -> download
    `dll0508filter-binaries` artifact -> sign `.sys` and Inf2Cat `.cat` locally
    with the test certificate -> verify catalog -> install. Unit tests
-   (`tests\packet_tests.c`, 53 checks) pass in CI.
+   (`tests\packet_tests.c`, 41 checks locally / 53 in CI) pass.
 9. **Rollback path preserved.** Vendor package remains in the driver store;
    `installer\uninstall-driver.ps1` restores `ApfiltrService` (optionally
-   `-DisableTestSigning`). Restore points #14-#24 exist; WinRE System Restore
+   `-DisableTestSigning`). Restore points #14-#26 exist; WinRE System Restore
    is the last resort.
 10. **Elevation without UAC prompts.** OpenCode runs elevated from the logon
     task; helper scripts are launched directly from this elevated session.
@@ -116,10 +120,24 @@ marked as feedback or hypothesis.
 | 1.1.4.0 | WdfMemoryCreate/WdfRequestCreate argument + target fixes | healthy | vendor sync-write still needed |
 | 1.1.5.0 | Vendor synchronous `IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER` with timeout | ident + full v3 OK (`TransformStatus=2`) | Pointer "running like crazy" (oversensitive); two fingers detected and pointer stops, but **no scroll** and **no taps** |
 | 1.1.6.0 | Wheel flags -> `MOUSE_WHEEL`/`MOUSE_HWHEEL` in `ButtonFlags` + signed delta in `ButtonData`; `PointerScale=4` w/ remainder accumulator; `ScrollStep=80`; taps 1F left / 2F right / 3F middle; v3 fluke filter | ident + full v3 OK 16:05 | **Functional but not good enough** - see section 4 |
+| 1.1.7.0 | `PointerSpeed` (percent) + `PointerAccel` ramp replacing `PointerScale`; `TapMoveMax`/`TapTimeMs` tunables (defaults 30 counts / 250 ms); post-gesture tap lockout; multi-finger count from bitmap firmware count; live settings-reload IOCTL `0x222004`; GUI wired to driver Parameters + natural-scroll checkboxes; app manifest requireAdministrator | ident + full v3 OK 16:54 | **Pending user test** (section 4) |
 
 ---
 
-## 4. Latest physical test feedback - 1.1.6.0 (2026-12-20, user)
+## 4. Physical test feedback
+
+### 1.1.7.0 - pending user test (live since 16:54)
+
+New in this build: percent pointer speed with acceleration ramp, tap slop 30
+counts / 250 ms timeout, post-gesture tap lockout, bitmap firmware finger
+count, live GUI tuning (no reboot/bring-up needed), natural-scroll checkboxes.
+Settings app: `tools\build-check\app\TouchpadSettings.exe` (run elevated).
+
+Tuning knobs (GUI or `manual-bringup.ps1` params): `PointerSpeed` 5..50 %,
+`PointerAccel` 0..100, `ScrollStep` 5..500, `ScrollFlags` bit0/bit1,
+`TapEnabled`, `TapMoveMax` 5..200, `TapTimeMs` 100..600.
+
+### 1.1.6.0 (2026-12-20, user)
 
 > "i couldn't test side scrolling, rest everything works. it doesn't work as
 > good as the default ALPS driver though. Like okay its functional, but its not
@@ -185,42 +203,37 @@ Then:
   `DeadZone_A/B/C/S3B`, `CursorSpeedScale_*`, `GP_ScrollThreshold_H/V`,
   `LocusThreshold`, `EnoughZCntForTap`, `MT_Pan_init_move`.
 
-### Code locations to change for 1.1.7.0
+### Code locations for the next iteration
 
-- `driver\src\Dll0508Filter.h`: tuning fields/defaults (`PointerSpeed`,
-  `TapMoveMax`, `TapTimeMs`, live-reload IOCTL code).
-- `driver\src\Dll0508Filter.c`: settings read at bring-up + control-device
-  reload IOCTL; `ReportPosition` tap state machine and pointer scaling;
-  settings reset on init.
-- `app\src\TouchpadSettings.cs`: wire existing sliders to driver Parameters,
-  add natural-scroll checkboxes, live-apply via IOCTL, load driver values.
-- `tools\manual-bringup.ps1`: new tuning params/defaults; keep restore point.
-- `tests\packet_tests.c`: add any pure scaling/tap helper tests if extracted.
+- `driver\src\Dll0508Filter.c`: `ReportPosition` tap state machine, pointer
+  scaling/acceleration, bitmap movement tracking; reload IOCTL in
+  `EvtControlDeviceIoControl`.
+- `driver\src\Dll0508Filter.h`: tunables/defaults/clamps.
+- `app\src\TouchpadSettings.cs`: slider<->driver mapping, natural-scroll
+  checkboxes, live apply.
+- `tools\manual-bringup.ps1`: tuning params/defaults; keep restore point.
 
 ---
 
 ## 6. Next steps (ordered)
 
-1. **1.1.7.0 driver + app:** live tuning path app -> driver Parameters + IOCTL
-   reload; add `PointerSpeed` (smooth percent, replaces coarse `PointerScale`),
-   `TapMoveMax` (tighten from 60 to ~25-30 raw counts), `TapTimeMs` (default
-   ~250 ms, GUI Tapping Speed), and natural-scroll checkboxes mapping to
-   `ScrollFlags` bits 0/1. Update `manual-bringup.ps1` defaults/params.
-2. **Tap discrimination:** make finger-count confirmation robust (ignore
-   transient count drops / require 2-finger observation before classifying
-   2-finger tap; do not emit left tap if contact ever had 2+ fingers). Ensure
-   any scroll motion or two-finger contact suppresses tap clicks.
-3. **Pointer feel:** replace integer divide with fractional speed scaling +
-   optional smooth acceleration matching vendor `CursorSpeedScale_GP=100` /
-   `MouseSensitivity_2K`; evaluate a small settling filter (only if hardware
-   test confirms jitter) - no extra deadzone.
-4. Build via CI, sign locally, restore point, install, reboot, full bring-up,
-   log results here, physical test (incl. horizontal scroll + natural scroll).
-5. After verification: remove `OpenCodeAutoStart-Elevated` task, fix/remove
+1. **User test of 1.1.7.0** (live now): pointer feel at several
+   `PointerSpeed`/`PointerAccel` combinations, tap precision
+   (`TapMoveMax`/`TapTimeMs`), 1/2/3-finger taps, two-finger swipe vs
+   right-click misclassification, vertical + horizontal scroll, natural
+   scrolling. Record results here.
+2. **If precision still feels "Linux-like":** add vendor-style refinements -
+   contact z threshold (`EnoughZCntForTap`), bitmap-based movement tracking for
+   multi-finger tap suppression, scroll start hysteresis
+   (`MT_Pan_init_move`/`MT_MinMovementPost`), and Locus/DeadZone-style pointer
+   smoothing - each behind a tunable with a conservative default.
+3. Build via CI, sign locally, restore point, install, reboot, full bring-up,
+   log results here, physical test.
+4. After verification: remove `OpenCodeAutoStart-Elevated` task, fix/remove
    stale `tools\post-reboot-verify.ps1` and status files, commit remaining
    tooling and this ledger.
-6. Recovery if anything regresses: `installer\uninstall-driver.ps1
-   -DisableTestSigning` or System Restore (latest points #23/#24; each new
+5. Recovery if anything regresses: `installer\uninstall-driver.ps1
+   -DisableTestSigning` or System Restore (latest points #25/#26; each new
    install/trigger creates a fresh one).
 
 ---
