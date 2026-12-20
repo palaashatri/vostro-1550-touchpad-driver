@@ -2567,9 +2567,13 @@ Dll0508Filter_BringupMain(
                 static const UCHAR resetCmd[] = { 0xFF };
                 UCHAR resetReply[2];
 
-                (void)Dll0508Filter_SendWithReplies(
-                    ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
-                    resetReply, sizeof(resetReply));
+                if (!Dll0508Filter_SendWithReplies(
+                        ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
+                        resetReply, sizeof(resetReply))) {
+                    (void)Dll0508Filter_SendWithReplies(
+                        ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
+                        resetReply, sizeof(resetReply));
+                }
             }
             (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
         }
