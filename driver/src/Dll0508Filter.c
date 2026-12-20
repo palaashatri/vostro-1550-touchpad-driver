@@ -59,6 +59,10 @@ Dll0508Filter_WriteULongValue(
     _In_ ULONG Value);
 
 static VOID Dll0508Filter_DelayMs(_In_ LONG Milliseconds);
+
+#if DLL0508_ENABLE_TRANSFORM
+static VOID Dll0508Filter_ApplyTuning(_In_ PDLL0508_FILTER_CONTEXT Ctx);
+#endif
 #endif
 
 /* Manual bring-up trigger control device name (user-mode path
@@ -417,6 +421,96 @@ Dll0508Filter_WriteULongValue(
     return status;
 }
 
+#if DLL0508_ENABLE_TRANSFORM
+static LONG
+Dll0508Filter_ClampLong(
+    _In_ LONG Value,
+    _In_ LONG Min,
+    _In_ LONG Max
+    )
+{
+    if (Value < Min) {
+        return Min;
+    }
+    if (Value > Max) {
+        return Max;
+    }
+    return Value;
+}
+
+/*
+ * Read the live-tunable values from the service Parameters key and apply
+ * them to the ISR context. Called once during bring-up (before
+ * TransformActive is set) and again from the control-device reload IOCTL
+ * so the settings application can tune pointer speed, scrolling, and tap
+ * recognition without re-initializing the touchpad.
+ */
+static VOID
+Dll0508Filter_ApplyTuning(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx
+    )
+{
+    ULONG scrollStep = (ULONG)DLL0508_DEFAULT_SCROLL_STEP;
+    ULONG scrollFlags = 0;
+    ULONG pointerSpeed = (ULONG)DLL0508_DEFAULT_POINTER_SPEED;
+    ULONG pointerAccel = (ULONG)DLL0508_DEFAULT_POINTER_ACCEL;
+    ULONG tapEnabled = (ULONG)DLL0508_DEFAULT_TAP_ENABLED;
+    ULONG tapMoveMax = (ULONG)DLL0508_DEFAULT_TAP_MOVE_MAX;
+    ULONG tapTimeMs = (ULONG)DLL0508_DEFAULT_TAP_TIME_MS;
+    LONG value;
+
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_SCROLL_STEP_VALUE,
+        (ULONG)DLL0508_DEFAULT_SCROLL_STEP, &scrollStep);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_SCROLL_FLAGS_VALUE, 0, &scrollFlags);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_POINTER_SPEED_VALUE,
+        (ULONG)DLL0508_DEFAULT_POINTER_SPEED, &pointerSpeed);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_POINTER_ACCEL_VALUE,
+        (ULONG)DLL0508_DEFAULT_POINTER_ACCEL, &pointerAccel);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_TAP_ENABLED_VALUE,
+        (ULONG)DLL0508_DEFAULT_TAP_ENABLED, &tapEnabled);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_TAP_MOVE_MAX_VALUE,
+        (ULONG)DLL0508_DEFAULT_TAP_MOVE_MAX, &tapMoveMax);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_TAP_TIME_MS_VALUE,
+        (ULONG)DLL0508_DEFAULT_TAP_TIME_MS, &tapTimeMs);
+
+    value = Dll0508Filter_ClampLong((LONG)scrollStep,
+                                    DLL0508_MIN_SCROLL_STEP,
+                                    DLL0508_MAX_SCROLL_STEP);
+    InterlockedExchange(&Ctx->ScrollStep, value);
+
+    InterlockedExchange(&Ctx->ScrollFlags, (LONG)(scrollFlags & 0x03u));
+
+    value = Dll0508Filter_ClampLong((LONG)pointerSpeed,
+                                    DLL0508_MIN_POINTER_SPEED,
+                                    DLL0508_MAX_POINTER_SPEED);
+    InterlockedExchange(&Ctx->PointerSpeed, value);
+
+    value = Dll0508Filter_ClampLong((LONG)pointerAccel,
+                                    DLL0508_MIN_POINTER_ACCEL,
+                                    DLL0508_MAX_POINTER_ACCEL);
+    InterlockedExchange(&Ctx->PointerAccel, value);
+
+    value = Dll0508Filter_ClampLong((LONG)tapMoveMax,
+                                    DLL0508_MIN_TAP_MOVE_MAX,
+                                    DLL0508_MAX_TAP_MOVE_MAX);
+    InterlockedExchange(&Ctx->TapMoveMax, value);
+
+    value = Dll0508Filter_ClampLong((LONG)tapTimeMs,
+                                    DLL0508_MIN_TAP_TIME_MS,
+                                    DLL0508_MAX_TAP_TIME_MS);
+    InterlockedExchange(&Ctx->TapTimeMs, value);
+
+    InterlockedExchange(&Ctx->TapEnabled, (tapEnabled != 0) ? 1 : 0);
+}
+#endif /* DLL0508_ENABLE_TRANSFORM */
+
 static VOID
 Dll0508Filter_CopyWide(
     _Out_ PWCHAR Destination,
@@ -663,9 +757,18 @@ Dll0508Filter_EvtDeviceAdd(
             InterlockedExchange64(&g_LastAddTick, (LONGLONG)tick);
         }
 #if DLL0508_ENABLE_TRANSFORM
-        ctx->ScrollStep = DLL0508_DEFAULT_SCROLL_STEP;
-        ctx->PointerScale = DLL0508_DEFAULT_POINTER_SCALE;
-        ctx->TapEnabled = (DLL0508_DEFAULT_TAP_ENABLED != 0) ? TRUE : FALSE;
+        InterlockedExchange(&ctx->ScrollStep, DLL0508_DEFAULT_SCROLL_STEP);
+        InterlockedExchange(&ctx->ScrollFlags, 0);
+        InterlockedExchange(&ctx->PointerSpeed,
+                            DLL0508_DEFAULT_POINTER_SPEED);
+        InterlockedExchange(&ctx->PointerAccel,
+                            DLL0508_DEFAULT_POINTER_ACCEL);
+        InterlockedExchange(&ctx->TapEnabled,
+                            DLL0508_DEFAULT_TAP_ENABLED);
+        InterlockedExchange(&ctx->TapMoveMax,
+                            DLL0508_DEFAULT_TAP_MOVE_MAX);
+        InterlockedExchange(&ctx->TapTimeMs,
+                            DLL0508_DEFAULT_TAP_TIME_MS);
 #endif
 #if DLL0508_ENABLE_PROBE
         /* Bring-up work item exists; the arm itself is read (and
@@ -866,6 +969,33 @@ Dll0508Filter_EvtControlDeviceIoControl(
             status = STATUS_SUCCESS;
         }
         KeReleaseSpinLock(&g_CtxLock, oldIrql);
+    } else if (IoControlCode == DLL0508_RELOAD_SETTINGS_IOCTL) {
+#if DLL0508_ENABLE_TRANSFORM
+        /* Take a reference on the PnP device under the same lock that
+         * protects g_CurrentCtx, then drop the lock before doing
+         * PASSIVE-level registry I/O so the context cannot be freed
+         * underneath the update. */
+        ctx = NULL;
+        KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+        if (g_CurrentCtx != NULL) {
+            ctx = (PDLL0508_FILTER_CONTEXT)g_CurrentCtx;
+            if (ctx->DeviceHandle != NULL) {
+                WdfObjectReference(ctx->DeviceHandle);
+            } else {
+                ctx = NULL;
+            }
+        }
+        KeReleaseSpinLock(&g_CtxLock, oldIrql);
+        if (ctx != NULL) {
+            Dll0508Filter_ApplyTuning(ctx);
+            WdfObjectDereference(ctx->DeviceHandle);
+            status = STATUS_SUCCESS;
+        } else {
+            status = STATUS_DEVICE_NOT_CONNECTED;
+        }
+#else
+        status = STATUS_NOT_SUPPORTED;
+#endif
     }
     WdfRequestComplete(Request, status);
 }
@@ -920,6 +1050,8 @@ Dll0508Filter_EvtDeviceD0Exit(
         ctx->MoveAccumX = 0;
         ctx->MoveAccumY = 0;
         ctx->TouchActive = FALSE;
+        ctx->TouchTapBlocked = FALSE;
+        ctx->TapLockoutTicks = 0;
         ctx->ScrollAccumX = 0;
         ctx->ScrollAccumY = 0;
         /* Clean exit: allow the next boot to re-initialize. A bugcheck
@@ -1066,11 +1198,13 @@ Dll0508Filter_QueueTapClick(
                              upFlag, 0, 0, 0);
 }
 
-/* Divide raw ALPS counts by PointerScale, preserving the sub-count
- * remainder across packets so slow movement is not lost. */
+/* Scale raw ALPS counts by PointerSpeed percent (100 = raw counts,
+ * 25 = one quarter), preserving the sub-count remainder across packets so
+ * slow movement is not lost. Remaining 0..99 ticks are carried into the
+ * next delta for both signs. */
 static LONG
 Dll0508Filter_ScaleDelta(
-    _In_ ULONG Scale,
+    _In_ ULONG SpeedPercent,
     _In_ LONG Delta,
     _Inout_ LONG *Accum
     )
@@ -1078,14 +1212,57 @@ Dll0508Filter_ScaleDelta(
     LONG total;
     LONG out;
 
-    if (Scale <= 1) {
+    if (SpeedPercent >= 100) {
         *Accum = 0;
         return Delta;
     }
-    total = *Accum + Delta;
-    out = total / (LONG)Scale;
-    *Accum = total - out * (LONG)Scale;
+    total = *Accum + Delta * (LONG)SpeedPercent;
+    out = total / 100;
+    *Accum = total - out * 100;
     return out;
+}
+
+/* Per-packet pointer gain: BaseSpeed percent for slow movement, ramping
+ * linearly toward 100% (raw counts) as the larger axis delta grows to
+ * DLL0508_POINTER_ACCEL_RANGE raw counts per packet. AccelPercent 0
+ * disables the ramp (pure linear scaling). */
+static ULONG
+Dll0508Filter_EffectiveSpeed(
+    _In_ ULONG BaseSpeed,
+    _In_ ULONG AccelPercent,
+    _In_ LONG Dx,
+    _In_ LONG Dy
+    )
+{
+    ULONG mag;
+    ULONG addMax;
+    ULONG add;
+    ULONG range = (ULONG)DLL0508_POINTER_ACCEL_RANGE;
+
+    if (BaseSpeed >= 100) {
+        return 100;
+    }
+    if (AccelPercent == 0) {
+        return BaseSpeed;
+    }
+    mag = (Dx < 0) ? (ULONG)(-Dx) : (ULONG)Dx;
+    if (Dy < 0) {
+        ULONG magY = (ULONG)(-Dy);
+        if (magY > mag) {
+            mag = magY;
+        }
+    } else if ((ULONG)Dy > mag) {
+        mag = (ULONG)Dy;
+    }
+    if (mag == 0) {
+        return BaseSpeed;
+    }
+    if (mag > range) {
+        mag = range;
+    }
+    addMax = ((100u - BaseSpeed) * AccelPercent) / 100u;
+    add = (addMax * mag) / range;
+    return BaseSpeed + add;
 }
 
 /*
@@ -1125,6 +1302,13 @@ Dll0508Filter_ReportPosition(
     ULONGLONG now;
     BOOLEAN tapPending = FALSE;
     ULONG tapFingers = 0;
+    LONG tapMoveMax = (Ctx->TapMoveMax > 0)
+        ? (LONG)Ctx->TapMoveMax : DLL0508_DEFAULT_TAP_MOVE_MAX;
+    ULONGLONG tapTimeTicks =
+        (ULONGLONG)((Ctx->TapTimeMs > 0) ? (ULONG)Ctx->TapTimeMs
+                                         : (ULONG)DLL0508_DEFAULT_TAP_TIME_MS) *
+        10000ULL;
+    ULONGLONG tapLockoutTicks = DLL0508_TAP_LOCKOUT_TICKS;
 
     /* Linux v3 quirk: real releases report x=y=z=0; a z=0 packet with
      * nonzero x/y is a fluke mid-stream and is ignored entirely. */
@@ -1153,6 +1337,8 @@ Dll0508Filter_ReportPosition(
         if (!Ctx->TouchActive) {
             Ctx->TouchActive = TRUE;
             Ctx->TouchMaxFingers = effectiveFingers;
+            Ctx->TouchTapBlocked =
+                (now < Ctx->TapLockoutTicks) ? TRUE : FALSE;
             Ctx->TouchStartX = (LONG)Pos->x;
             Ctx->TouchStartY = (LONG)Pos->y;
             Ctx->TouchStartTicks = now;
@@ -1177,22 +1363,29 @@ Dll0508Filter_ReportPosition(
             if (moveY < 0) {
                 moveY = -moveY;
             }
-            if (moveX > DLL0508_TAP_MOVE_MAX ||
-                moveY > DLL0508_TAP_MOVE_MAX) {
+            if (moveX > tapMoveMax || moveY > tapMoveMax) {
                 Ctx->TouchMoved = TRUE;
             }
-            if (now - Ctx->TouchStartTicks > DLL0508_TAP_MAX_TICKS) {
+            if (now - Ctx->TouchStartTicks > tapTimeTicks) {
                 Ctx->TouchExpired = TRUE;
             }
         }
     } else if (Ctx->TouchActive) {
-        if (now - Ctx->TouchStartTicks > DLL0508_TAP_MAX_TICKS) {
+        if (now - Ctx->TouchStartTicks > tapTimeTicks) {
             Ctx->TouchExpired = TRUE;
         }
-        if (Ctx->TapEnabled && !Ctx->TouchMoved && !Ctx->TouchExpired &&
+        if (Ctx->TapEnabled != 0 && !Ctx->TouchTapBlocked &&
+            !Ctx->TouchMoved && !Ctx->TouchExpired &&
             !Ctx->TouchButtonSeen && buttons == 0) {
             tapPending = TRUE;
             tapFingers = Ctx->TouchMaxFingers;
+        }
+        /* A lift that ends a multi-finger gesture (even a cancelled short
+         * swipe that never reached the wheel step) arms a short lockout:
+         * any finger still down from that same gesture, or a contact that
+         * starts immediately after it, must not become a 1-finger click. */
+        if (Ctx->TouchMaxFingers >= 2) {
+            Ctx->TapLockoutTicks = now + tapLockoutTicks;
         }
         Ctx->TouchActive = FALSE;
     }
@@ -1301,12 +1494,17 @@ Dll0508Filter_ReportPosition(
                 Ctx->MoveAccumY = 0;
             }
             if (dx != 0 || dy != 0) {
-                ULONG scale = (Ctx->PointerScale != 0)
-                    ? Ctx->PointerScale : 1;
+                ULONG baseSpeed = (Ctx->PointerSpeed > 0)
+                    ? (ULONG)Ctx->PointerSpeed
+                    : (ULONG)DLL0508_DEFAULT_POINTER_SPEED;
+                ULONG accelPercent = (Ctx->PointerAccel > 0)
+                    ? (ULONG)Ctx->PointerAccel : 0;
+                ULONG speed = Dll0508Filter_EffectiveSpeed(
+                    baseSpeed, accelPercent, dx, dy);
                 LONG moveX = Dll0508Filter_ScaleDelta(
-                    scale, dx, &Ctx->MoveAccumX);
+                    speed, dx, &Ctx->MoveAccumX);
                 LONG moveY = Dll0508Filter_ScaleDelta(
-                    scale, dy, &Ctx->MoveAccumY);
+                    speed, dy, &Ctx->MoveAccumY);
 
                 if (moveX != 0 || moveY != 0 || buttonFlags != 0) {
                     Dll0508Filter_QueueInput(Ctx, CurrentInput,
@@ -1474,6 +1672,15 @@ Dll0508Filter_IsrHook(
                 LONG fingers = (LONG)alps_v3_bitmap_finger_count(
                     pkt.x_map, pkt.y_map);
 
+                /* The run count can miss overlapping/adjacent fingers or
+                 * be empty when a map is zero. The directed bitmap packet
+                 * also encodes the firmware finger count (p[5] & 3, +1);
+                 * use the larger value so a two-finger contact is not
+                 * misread as one finger (which made two-finger taps come
+                 * out as left clicks). */
+                if ((LONG)pkt.fingers > fingers) {
+                    fingers = (LONG)pkt.fingers;
+                }
                 ctx->MultiPending = FALSE;
                 if (alps_decode_v3(ctx->MultiData, &pos) &&
                     pos.kind == ALPS_PACKET_POSITION) {
@@ -1889,10 +2096,6 @@ Dll0508Filter_BringupMain(
     BOOLEAN enableTransform = FALSE;
     BOOLEAN statusArmed = FALSE;
     ULONG transformStatus = DLL0508_STATUS_IDLE;
-    ULONG scrollStep = DLL0508_DEFAULT_SCROLL_STEP;
-    ULONG scrollFlags = 0;
-    ULONG pointerScale = DLL0508_DEFAULT_POINTER_SCALE;
-    ULONG tapEnabled = DLL0508_DEFAULT_TAP_ENABLED;
 #endif
 
     DLL0508_DBG(("Dll0508Filter: bring-up start\n"));
@@ -1934,33 +2137,7 @@ Dll0508Filter_BringupMain(
     (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_TRANSFORM_STATUS_VALUE,
                                        DLL0508_STATUS_IDLE,
                                        &transformStatus);
-    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_SCROLL_STEP_VALUE,
-                                       DLL0508_DEFAULT_SCROLL_STEP,
-                                       &scrollStep);
-    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_SCROLL_FLAGS_VALUE,
-                                       0, &scrollFlags);
-    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_POINTER_SCALE_VALUE,
-                                       DLL0508_DEFAULT_POINTER_SCALE,
-                                       &pointerScale);
-    (void)Dll0508Filter_ReadULongValue(ctx, DLL0508_TAP_ENABLED_VALUE,
-                                       DLL0508_DEFAULT_TAP_ENABLED,
-                                       &tapEnabled);
-    if (scrollStep < 5) {
-        scrollStep = 5;
-    }
-    if (scrollStep > 500) {
-        scrollStep = 500;
-    }
-    if (pointerScale < 1) {
-        pointerScale = 1;
-    }
-    if (pointerScale > 16) {
-        pointerScale = 16;
-    }
-    ctx->ScrollStep = scrollStep;
-    ctx->ScrollFlags = scrollFlags;
-    ctx->PointerScale = pointerScale;
-    ctx->TapEnabled = (tapEnabled != 0) ? TRUE : FALSE;
+    Dll0508Filter_ApplyTuning(ctx);
 
     /* Manual trigger only: without the one-shot arm this run is a
      * no-op. The arm was read+cleared+flushed above, before commands. */
@@ -2179,6 +2356,8 @@ Dll0508Filter_BringupMain(
             ctx->TouchMoved = FALSE;
             ctx->TouchExpired = FALSE;
             ctx->TouchButtonSeen = FALSE;
+            ctx->TouchTapBlocked = FALSE;
+            ctx->TapLockoutTicks = 0;
             ctx->MultiPending = FALSE;
             ctx->FingerCount = 0;
             ctx->ScrollActive = FALSE;

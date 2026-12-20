@@ -26,10 +26,13 @@
 #>
 param(
     [switch]$Full,
-    [int]$PointerScale = -1,
+    [int]$PointerSpeed = -1,
+    [int]$PointerAccel = -1,
     [int]$ScrollStep = -1,
     [int]$ScrollFlags = -1,
-    [int]$TapEnabled = -1
+    [int]$TapEnabled = -1,
+    [int]$TapMoveMax = -1,
+    [int]$TapTimeMs = -1
 )
 
 $ErrorActionPreference = 'Continue'
@@ -76,21 +79,33 @@ New-ItemProperty -Path $mech -Name 'ProbeOnConnect' -Value 1 -PropertyType DWord
 if (-not (Get-ItemProperty $mech -Name 'ScrollStep' -ErrorAction SilentlyContinue)) {
     New-ItemProperty -Path $mech -Name 'ScrollStep' -Value 80 -PropertyType DWord -Force | Out-Null
 }
-if (-not (Get-ItemProperty $mech -Name 'PointerScale' -ErrorAction SilentlyContinue)) {
-    New-ItemProperty -Path $mech -Name 'PointerScale' -Value 4 -PropertyType DWord -Force | Out-Null
+if (-not (Get-ItemProperty $mech -Name 'PointerSpeed' -ErrorAction SilentlyContinue)) {
+    New-ItemProperty -Path $mech -Name 'PointerSpeed' -Value 25 -PropertyType DWord -Force | Out-Null
+}
+if (-not (Get-ItemProperty $mech -Name 'PointerAccel' -ErrorAction SilentlyContinue)) {
+    New-ItemProperty -Path $mech -Name 'PointerAccel' -Value 40 -PropertyType DWord -Force | Out-Null
 }
 if (-not (Get-ItemProperty $mech -Name 'TapEnabled' -ErrorAction SilentlyContinue)) {
     New-ItemProperty -Path $mech -Name 'TapEnabled' -Value 1 -PropertyType DWord -Force | Out-Null
 }
+if (-not (Get-ItemProperty $mech -Name 'TapMoveMax' -ErrorAction SilentlyContinue)) {
+    New-ItemProperty -Path $mech -Name 'TapMoveMax' -Value 30 -PropertyType DWord -Force | Out-Null
+}
+if (-not (Get-ItemProperty $mech -Name 'TapTimeMs' -ErrorAction SilentlyContinue)) {
+    New-ItemProperty -Path $mech -Name 'TapTimeMs' -Value 250 -PropertyType DWord -Force | Out-Null
+}
 if (-not (Get-ItemProperty $mech -Name 'ScrollFlags' -ErrorAction SilentlyContinue)) {
     New-ItemProperty -Path $mech -Name 'ScrollFlags' -Value 0 -PropertyType DWord -Force | Out-Null
 }
-if ($PointerScale -ge 0) { New-ItemProperty -Path $mech -Name 'PointerScale' -Value $PointerScale -PropertyType DWord -Force | Out-Null }
+if ($PointerSpeed -ge 0) { New-ItemProperty -Path $mech -Name 'PointerSpeed' -Value $PointerSpeed -PropertyType DWord -Force | Out-Null }
+if ($PointerAccel -ge 0) { New-ItemProperty -Path $mech -Name 'PointerAccel' -Value $PointerAccel -PropertyType DWord -Force | Out-Null }
 if ($ScrollStep -ge 0) { New-ItemProperty -Path $mech -Name 'ScrollStep' -Value $ScrollStep -PropertyType DWord -Force | Out-Null }
 if ($ScrollFlags -ge 0) { New-ItemProperty -Path $mech -Name 'ScrollFlags' -Value $ScrollFlags -PropertyType DWord -Force | Out-Null }
 if ($TapEnabled -ge 0) { New-ItemProperty -Path $mech -Name 'TapEnabled' -Value $TapEnabled -PropertyType DWord -Force | Out-Null }
+if ($TapMoveMax -ge 0) { New-ItemProperty -Path $mech -Name 'TapMoveMax' -Value $TapMoveMax -PropertyType DWord -Force | Out-Null }
+if ($TapTimeMs -ge 0) { New-ItemProperty -Path $mech -Name 'TapTimeMs' -Value $TapTimeMs -PropertyType DWord -Force | Out-Null }
 $sv = Get-ItemProperty $mech
-Write-Host "ARMED enableTransform=$(if ($Full) { 1 } else { 0 }) probeOnConnect=1 transformStatus=0 pointerScale=$($sv.PointerScale) scrollStep=$($sv.ScrollStep) scrollFlags=$($sv.ScrollFlags) tapEnabled=$($sv.TapEnabled)"
+Write-Host "ARMED enableTransform=$(if ($Full) { 1 } else { 0 }) probeOnConnect=1 transformStatus=0 pointerSpeed=$($sv.PointerSpeed) pointerAccel=$($sv.PointerAccel) scrollStep=$($sv.ScrollStep) scrollFlags=$($sv.ScrollFlags) tapEnabled=$($sv.TapEnabled) tapMoveMax=$($sv.TapMoveMax) tapTimeMs=$($sv.TapTimeMs)"
 
 Write-Host '--- firing device-interface IOCTL ---'
 $cs = @'
@@ -142,7 +157,7 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 $v = Get-ItemProperty $mech -ErrorAction SilentlyContinue
 if ($v) {
-    'Dll0508ProbeStage','Dll0508ProbeStatus','Dll0508TransformState','TransformStatus','Dll0508ProbeClass','Dll0508ProbeResult','Dll0508ProbeE6','Dll0508ProbeE7','Dll0508ProbeEC','Dll0508ProbeE6Valid','ProbeOnConnect','PointerScale','ScrollStep','ScrollFlags','TapEnabled' | ForEach-Object {
+    'Dll0508ProbeStage','Dll0508ProbeStatus','Dll0508TransformState','TransformStatus','Dll0508ProbeClass','Dll0508ProbeResult','Dll0508ProbeE6','Dll0508ProbeE7','Dll0508ProbeEC','Dll0508ProbeE6Valid','ProbeOnConnect','PointerSpeed','PointerAccel','ScrollStep','ScrollFlags','TapEnabled','TapMoveMax','TapTimeMs' | ForEach-Object {
         if ($null -ne $v.$_) { "$_=$($v.$_)" }
     }
     Write-Host '--- history (slot order may interleave across incarnations; @N = seconds since boot) ---'
@@ -151,4 +166,4 @@ if ($v) {
         "SEND_FAIL stage=$($v.Dll0508SendFailStage) status=0x{0:X8} cmd=0x{1:X2} ackBefore=$($v.Dll0508SendAckBefore) ackAfter=$($v.Dll0508SendAckAfter)" -f ([uint32]$v.Dll0508SendFailStatus), ([uint32]$v.Dll0508SendFailCmd)
     }
 }
-Write-Host 'NEXT=If state=active: test 1-finger move/click, 2-finger scroll, 1-finger tap (left), 2-finger tap (right), 3-finger tap (middle). Tune with -PointerScale/-ScrollStep/-ScrollFlags/-TapEnabled (retrigger -Full).'
+Write-Host 'NEXT=If state=active: test 1-finger move/click, 2-finger scroll (V+H), 1/2/3-finger taps. Live tuning: use TouchpadSettings.exe (writes Parameters + reload IOCTL) or retrigger -Full with -PointerSpeed (5..50 %), -PointerAccel (0..100), -ScrollStep (5..500), -ScrollFlags (bit0 V invert, bit1 H invert), -TapEnabled (0/1), -TapMoveMax (5..200 raw counts), -TapTimeMs (100..600 ms).'

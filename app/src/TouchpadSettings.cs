@@ -20,6 +20,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -30,6 +31,16 @@ namespace Dell0508FilterSettings
         internal const string MachineKeyPath = @"SOFTWARE\Dell0508Filter\Settings";
         internal const string ProbeKeyPath =
             @"SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters";
+        internal const string DriverParamsPath =
+            @"SYSTEM\CurrentControlSet\Services\Dll0508Filter\Parameters";
+
+        internal static bool AppSettingsExist()
+        {
+            using (RegistryKey k = Registry.LocalMachine.OpenSubKey(MachineKeyPath))
+            {
+                return k != null;
+            }
+        }
 
         internal static int GetInt(string name, int fallback)
         {
@@ -135,6 +146,149 @@ namespace Dell0508FilterSettings
         }
     }
 
+    // Bridges the settings UI to the live Dll0508Filter tunables
+    // (service Parameters key + reload IOCTL on \\.\Dll0508Bringup).
+    internal static class DriverTuning
+    {
+        internal const uint ReloadSettingsIoctl = 0x222004u; // CTL_CODE(0x22, 0x801, 0, 0)
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateFile(string name, uint access, uint share,
+            IntPtr security, uint creation, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(IntPtr device, uint code,
+            IntPtr inBuffer, uint inSize, IntPtr outBuffer, uint outSize,
+            out uint returned, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        internal static int Clamp(int value, int min, int max)
+        {
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
+        }
+
+        // Touchpad Speed slider (0..100) -> PointerSpeed percent (5..50).
+        // Default slider 50 -> 25% (= old PointerScale 4).
+        internal static int PointerSpeedFromSlider(int slider)
+        {
+            return Clamp(slider / 2, 5, 50);
+        }
+        internal static int SliderFromPointerSpeed(int speedPercent)
+        {
+            return Clamp(speedPercent * 2, 0, 100);
+        }
+
+        // Scrolling Speed slider (0..100) -> raw counts per wheel notch.
+        // Default slider 50 -> ScrollStep 80; slider 100 -> ~15 (fast);
+        // slider 0 -> ~421 (slow). Geometric so equal steps feel equal.
+        internal static int ScrollStepFromSlider(int slider)
+        {
+            double step = 80.0 * Math.Pow(0.19, (slider - 50) / 50.0);
+            return Clamp((int)Math.Round(step), 5, 500);
+        }
+        internal static int SliderFromScrollStep(int step)
+        {
+            step = Clamp(step, 5, 500);
+            double slider = 50.0 + 50.0 * Math.Log(step / 80.0) / Math.Log(0.19);
+            return Clamp((int)Math.Round(slider), 0, 100);
+        }
+
+        // Tapping Speed slider (0..100) -> TapTimeMs (350..150).
+        // Default slider 50 -> 250 ms.
+        internal static int TapTimeMsFromSlider(int slider)
+        {
+            return Clamp(350 - 2 * slider, 150, 350);
+        }
+        internal static int SliderFromTapTimeMs(int ms)
+        {
+            return Clamp((350 - ms) / 2, 0, 100);
+        }
+
+        // Tap Movement Tolerance slider (0..100) -> TapMoveMax raw counts
+        // (10..90). Default slider 25 -> 30 raw counts (~1.1 mm).
+        internal static int TapMoveMaxFromSlider(int slider)
+        {
+            return Clamp(10 + (int)Math.Round(slider * 0.8), 10, 90);
+        }
+        internal static int SliderFromTapMoveMax(int raw)
+        {
+            return Clamp((int)Math.Round((raw - 10) / 0.8), 0, 100);
+        }
+
+        internal static int ScrollFlagsFromData(TouchpadSettingsData data)
+        {
+            int flags = 0;
+            if (data.ReverseScrollingVertical) flags |= 1;
+            if (data.ReverseScrollingHorizontal) flags |= 2;
+            return flags;
+        }
+
+        private static bool TryReloadLive()
+        {
+            // GENERIC_WRITE, share read|write, OPEN_EXISTING.
+            IntPtr h = CreateFile(@"\\.\Dll0508Bringup", 0x40000000u, 3u,
+                IntPtr.Zero, 3u, 0u, IntPtr.Zero);
+            if (h == new IntPtr(-1)) return false;
+            try
+            {
+                uint returned;
+                return DeviceIoControl(h, ReloadSettingsIoctl, IntPtr.Zero, 0,
+                    IntPtr.Zero, 0, out returned, IntPtr.Zero);
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+
+        // Writes the mapped tunables into the driver's service Parameters
+        // key and asks the driver to apply them live. Returns a message for
+        // the UI; live is true only when the reload IOCTL succeeded.
+        internal static string Apply(TouchpadSettingsData d, out bool live)
+        {
+            live = false;
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(
+                           SettingsStore.DriverParamsPath, true))
+                {
+                    if (k == null)
+                    {
+                        return "Driver Parameters key not found (Dll0508Filter not installed?) - settings saved in the app key only.";
+                    }
+                    k.SetValue("PointerSpeed", PointerSpeedFromSlider(d.TouchpadSpeed),
+                               RegistryValueKind.DWord);
+                    k.SetValue("PointerAccel", Clamp(d.PointerAcceleration, 0, 100),
+                               RegistryValueKind.DWord);
+                    k.SetValue("ScrollStep", ScrollStepFromSlider(d.TwoFingerScrollSpeed),
+                               RegistryValueKind.DWord);
+                    k.SetValue("ScrollFlags", ScrollFlagsFromData(d),
+                               RegistryValueKind.DWord);
+                    k.SetValue("TapEnabled", d.TapToClick ? 1 : 0,
+                               RegistryValueKind.DWord);
+                    k.SetValue("TapMoveMax", TapMoveMaxFromSlider(d.TapMoveTolerance),
+                               RegistryValueKind.DWord);
+                    k.SetValue("TapTimeMs", TapTimeMsFromSlider(d.TappingSpeed),
+                               RegistryValueKind.DWord);
+                }
+                live = TryReloadLive();
+                return live
+                    ? "Driver tuning applied live."
+                    : "Driver tuning saved; live reload unavailable, it will apply at the next bring-up.";
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return "Driver tuning NOT applied: run Touchpad Settings as Administrator (app settings were saved).";
+            }
+            catch (Exception ex)
+            {
+                return "Driver tuning NOT applied: " + ex.Message;
+            }
+        }
+    }
+
     internal sealed class TouchpadSettingsData
     {
         // Device Select
@@ -155,7 +309,9 @@ namespace Dell0508FilterSettings
         internal int ScrollingSpeed = 40;
         // Two-Finger
         internal bool TwoFingerScrolling = true;
-        internal int TwoFingerScrollSpeed = 40;
+        internal int TwoFingerScrollSpeed = 50;
+        internal bool ReverseScrollingVertical = false;
+        internal bool ReverseScrollingHorizontal = false;
         internal bool PinchZoom = true;
         internal int ZoomRate = 50;
         internal bool Rotation = false;
@@ -165,10 +321,12 @@ namespace Dell0508FilterSettings
         internal string HomeAction = "Minimize All Windows";
         // Touchpad Settings
         internal int TouchpadSpeed = 50;
+        internal int PointerAcceleration = 40;
         internal int TouchSensitivity = 50;
         internal bool TapToClick = true;
         internal bool DragLock = true;
         internal int TappingSpeed = 50;
+        internal int TapMoveTolerance = 25;
         internal bool TouchCheckEnabled = true;
         internal int TouchCheckMin = 50;
         internal int TouchCheckMax = 50;
@@ -192,6 +350,8 @@ namespace Dell0508FilterSettings
             ScrollingSpeed = SettingsStore.GetInt("ScrollingSpeed", ScrollingSpeed);
             TwoFingerScrolling = SettingsStore.GetInt("TwoFingerScrolling", 1) != 0;
             TwoFingerScrollSpeed = SettingsStore.GetInt("TwoFingerScrollSpeed", TwoFingerScrollSpeed);
+            ReverseScrollingVertical = SettingsStore.GetInt("ReverseScrollingVertical", 0) != 0;
+            ReverseScrollingHorizontal = SettingsStore.GetInt("ReverseScrollingHorizontal", 0) != 0;
             PinchZoom = SettingsStore.GetInt("PinchZoom", 1) != 0;
             ZoomRate = SettingsStore.GetInt("ZoomRate", ZoomRate);
             Rotation = SettingsStore.GetInt("Rotation", 0) != 0;
@@ -199,14 +359,56 @@ namespace Dell0508FilterSettings
             MyFavoritesEnabled = SettingsStore.GetInt("MyFavoritesEnabled", 0) != 0;
             HomeAction = SettingsStore.GetString("HomeAction", HomeAction);
             TouchpadSpeed = SettingsStore.GetInt("TouchpadSpeed", TouchpadSpeed);
+            PointerAcceleration = SettingsStore.GetInt("PointerAcceleration", PointerAcceleration);
             TouchSensitivity = SettingsStore.GetInt("TouchSensitivity", TouchSensitivity);
             TapToClick = SettingsStore.GetInt("TapToClick", 1) != 0;
             DragLock = SettingsStore.GetInt("DragLock", 1) != 0;
             TappingSpeed = SettingsStore.GetInt("TappingSpeed", TappingSpeed);
+            TapMoveTolerance = SettingsStore.GetInt("TapMoveTolerance", TapMoveTolerance);
             TouchCheckEnabled = SettingsStore.GetInt("TouchCheckEnabled", 1) != 0;
             TouchCheckMin = SettingsStore.GetInt("TouchCheckMin", TouchCheckMin);
             TouchCheckMax = SettingsStore.GetInt("TouchCheckMax", TouchCheckMax);
             ShowTaskbarIcon = SettingsStore.GetInt("ShowTaskbarIcon", 1) != 0;
+            // The live driver Parameters key is authoritative for the
+            // tunables it owns, so the sliders always show what the
+            // touchpad is actually doing right now.
+            LoadFromDriver();
+        }
+
+        // Reflect the driver's current live tunables so the sliders show
+        // what the touchpad is actually doing.
+        private void LoadFromDriver()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(
+                           SettingsStore.DriverParamsPath))
+                {
+                    if (k == null) return;
+                    object v = k.GetValue("PointerSpeed");
+                    if (v is int) TouchpadSpeed = DriverTuning.SliderFromPointerSpeed((int)v);
+                    v = k.GetValue("PointerAccel");
+                    if (v is int) PointerAcceleration = DriverTuning.Clamp((int)v, 0, 100);
+                    v = k.GetValue("ScrollStep");
+                    if (v is int) TwoFingerScrollSpeed = DriverTuning.SliderFromScrollStep((int)v);
+                    v = k.GetValue("ScrollFlags");
+                    if (v is int)
+                    {
+                        ReverseScrollingVertical = (((int)v) & 1) != 0;
+                        ReverseScrollingHorizontal = (((int)v) & 2) != 0;
+                    }
+                    v = k.GetValue("TapEnabled");
+                    if (v is int) TapToClick = ((int)v) != 0;
+                    v = k.GetValue("TapMoveMax");
+                    if (v is int) TapMoveTolerance = DriverTuning.SliderFromTapMoveMax((int)v);
+                    v = k.GetValue("TapTimeMs");
+                    if (v is int) TappingSpeed = DriverTuning.SliderFromTapTimeMs((int)v);
+                }
+            }
+            catch (Exception)
+            {
+                // Values stay at defaults if the driver key cannot be read.
+            }
         }
 
         internal void Save()
@@ -226,6 +428,8 @@ namespace Dell0508FilterSettings
             SettingsStore.SetInt("ScrollingSpeed", ScrollingSpeed);
             SettingsStore.SetInt("TwoFingerScrolling", TwoFingerScrolling ? 1 : 0);
             SettingsStore.SetInt("TwoFingerScrollSpeed", TwoFingerScrollSpeed);
+            SettingsStore.SetInt("ReverseScrollingVertical", ReverseScrollingVertical ? 1 : 0);
+            SettingsStore.SetInt("ReverseScrollingHorizontal", ReverseScrollingHorizontal ? 1 : 0);
             SettingsStore.SetInt("PinchZoom", PinchZoom ? 1 : 0);
             SettingsStore.SetInt("ZoomRate", ZoomRate);
             SettingsStore.SetInt("Rotation", Rotation ? 1 : 0);
@@ -233,10 +437,12 @@ namespace Dell0508FilterSettings
             SettingsStore.SetInt("MyFavoritesEnabled", MyFavoritesEnabled ? 1 : 0);
             SettingsStore.SetString("HomeAction", HomeAction);
             SettingsStore.SetInt("TouchpadSpeed", TouchpadSpeed);
+            SettingsStore.SetInt("PointerAcceleration", PointerAcceleration);
             SettingsStore.SetInt("TouchSensitivity", TouchSensitivity);
             SettingsStore.SetInt("TapToClick", TapToClick ? 1 : 0);
             SettingsStore.SetInt("DragLock", DragLock ? 1 : 0);
             SettingsStore.SetInt("TappingSpeed", TappingSpeed);
+            SettingsStore.SetInt("TapMoveTolerance", TapMoveTolerance);
             SettingsStore.SetInt("TouchCheckEnabled", TouchCheckEnabled ? 1 : 0);
             SettingsStore.SetInt("TouchCheckMin", TouchCheckMin);
             SettingsStore.SetInt("TouchCheckMax", TouchCheckMax);
@@ -264,6 +470,8 @@ namespace Dell0508FilterSettings
             c.ScrollingSpeed = ScrollingSpeed;
             c.TwoFingerScrolling = TwoFingerScrolling;
             c.TwoFingerScrollSpeed = TwoFingerScrollSpeed;
+            c.ReverseScrollingVertical = ReverseScrollingVertical;
+            c.ReverseScrollingHorizontal = ReverseScrollingHorizontal;
             c.PinchZoom = PinchZoom;
             c.ZoomRate = ZoomRate;
             c.Rotation = Rotation;
@@ -271,10 +479,12 @@ namespace Dell0508FilterSettings
             c.MyFavoritesEnabled = MyFavoritesEnabled;
             c.HomeAction = HomeAction;
             c.TouchpadSpeed = TouchpadSpeed;
+            c.PointerAcceleration = PointerAcceleration;
             c.TouchSensitivity = TouchSensitivity;
             c.TapToClick = TapToClick;
             c.DragLock = DragLock;
             c.TappingSpeed = TappingSpeed;
+            c.TapMoveTolerance = TapMoveTolerance;
             c.TouchCheckEnabled = TouchCheckEnabled;
             c.TouchCheckMin = TouchCheckMin;
             c.TouchCheckMax = TouchCheckMax;
@@ -348,18 +558,28 @@ namespace Dell0508FilterSettings
             try
             {
                 Working.Save();
+                bool liveApplied;
+                string driverMsg = DriverTuning.Apply(Working, out liveApplied);
                 Data = Working.Clone();
                 if (stayOpen)
                 {
                     MessageBox.Show(this,
-                        "Settings saved. Driver-side settings apply when the " +
-                        "Dll0508Filter driver (re)starts; double-click speed " +
-                        "and button swap apply immediately.",
+                        "Settings saved.\r\n\r\n" + driverMsg + "\r\n" +
+                        "Double-click speed and button swap apply immediately.",
                         "Touchpad Settings", MessageBoxButtons.OK,
-                        MessageBoxIcon.Information);
+                        liveApplied ? MessageBoxIcon.Information
+                                     : MessageBoxIcon.Warning);
                 }
                 else if (close)
                 {
+                    if (!liveApplied)
+                    {
+                        MessageBox.Show(this,
+                            "Settings saved, but the live driver update did not apply:\r\n\r\n" +
+                            driverMsg,
+                            "Touchpad Settings", MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
                     Close();
                 }
             }
@@ -576,7 +796,7 @@ namespace Dell0508FilterSettings
         private CheckBox chkSingle, chkCircular, chkZoom, chkUsbNote;
         private RadioButton rbNarrow, rbNormal, rbWide;
         private TrackBar trScrollSpeed;
-        private CheckBox chkTwoScroll, chkPinch, chkRotation;
+        private CheckBox chkTwoScroll, chkPinch, chkRotation, chkNaturalV, chkNaturalH;
         private TrackBar trTwoSpeed, trZoomRate;
         private CheckBox chkFlick, chkFavorites, chkHome;
         private ComboBox cbHomeAction;
@@ -630,6 +850,15 @@ namespace Dell0508FilterSettings
             chkRotation.Location = new Point(30, 260); chkRotation.AutoSize = true;
             pTwo.Controls.Add(chkRotation);
 
+            chkNaturalV = new CheckBox();
+            chkNaturalV.Text = "Reverse vertical scrolling (natural scrolling)";
+            chkNaturalV.Location = new Point(30, 300); chkNaturalV.AutoSize = true;
+            pTwo.Controls.Add(chkNaturalV);
+            chkNaturalH = new CheckBox();
+            chkNaturalH.Text = "Reverse horizontal scrolling";
+            chkNaturalH.Location = new Point(30, 330); chkNaturalH.AutoSize = true;
+            pTwo.Controls.Add(chkNaturalH);
+
             // --- Multi-Finger tab ---
             chkFlick = new CheckBox(); chkFlick.Text = "Enable Flick";
             chkFlick.Location = new Point(30, 40); chkFlick.AutoSize = true;
@@ -679,6 +908,8 @@ namespace Dell0508FilterSettings
             chkPinch.Checked = Working.PinchZoom;
             trZoomRate.Value = Working.ZoomRate;
             chkRotation.Checked = Working.Rotation;
+            chkNaturalV.Checked = Working.ReverseScrollingVertical;
+            chkNaturalH.Checked = Working.ReverseScrollingHorizontal;
             chkFlick.Checked = Working.FlickEnabled;
             chkFavorites.Checked = Working.MyFavoritesEnabled;
             chkHome.Checked = Working.HomeAction != "Disabled";
@@ -694,10 +925,12 @@ namespace Dell0508FilterSettings
             Working.ScrollZoneWidth = "Normal";
             Working.ScrollingSpeed = 40;
             Working.TwoFingerScrolling = true;
-            Working.TwoFingerScrollSpeed = 40;
+            Working.TwoFingerScrollSpeed = 50;
             Working.PinchZoom = true;
             Working.ZoomRate = 50;
             Working.Rotation = false;
+            Working.ReverseScrollingVertical = false;
+            Working.ReverseScrollingHorizontal = false;
             Working.FlickEnabled = false;
             Working.MyFavoritesEnabled = false;
             Working.HomeAction = "Minimize All Windows";
@@ -717,6 +950,8 @@ namespace Dell0508FilterSettings
             Working.PinchZoom = chkPinch.Checked;
             Working.ZoomRate = trZoomRate.Value;
             Working.Rotation = chkRotation.Checked;
+            Working.ReverseScrollingVertical = chkNaturalV.Checked;
+            Working.ReverseScrollingHorizontal = chkNaturalH.Checked;
             Working.FlickEnabled = chkFlick.Checked;
             Working.MyFavoritesEnabled = chkFavorites.Checked;
             Working.HomeAction = chkHome.Checked
@@ -727,7 +962,7 @@ namespace Dell0508FilterSettings
 
     internal sealed class TouchpadSettingsForm : SettingsFormBase
     {
-        private TrackBar trSpeed, trSensitivity, trTapping, trTouchMin, trTouchMax;
+        private TrackBar trSpeed, trAccel, trSensitivity, trTapping, trTapMove, trTouchMin, trTouchMax;
         private CheckBox chkTap, chkDragLock, chkTouchCheck;
 
         internal TouchpadSettingsForm(TouchpadSettingsData data) : base("Dell Touchpad - Touchpad Settings", data)
@@ -736,78 +971,104 @@ namespace Dell0508FilterSettings
             body.Dock = DockStyle.Fill;
             Controls.Add(body);
 
-            Label l1 = SectionLabel(body, "Touchpad Speed", 20, 20);
-            trSpeed = MakeSlider(body, 20, 50);
-            Label l2 = SectionLabel(body, "Touch Sensitivity", 20, 110);
-            trSensitivity = MakeSlider(body, 20, 140);
+            trSpeed = AddSliderRow(body, "Touchpad Speed", "Slow", "Fast", 15);
+            trAccel = AddSliderRow(body, "Pointer Acceleration", "Off", "High", 60);
+            trSensitivity = AddSliderRow(body, "Touch Sensitivity", "Low", "High", 105);
+            trTapping = AddSliderRow(body, "Tapping Speed", "Slow", "Fast", 150);
+            trTapMove = AddSliderRow(body, "Tap Move Tolerance", "Tight", "Loose", 195);
+            trTouchMin = AddSliderRow(body, "TouchCheck Minimum", "Low", "High", 240);
+            trTouchMax = AddSliderRow(body, "TouchCheck Maximum", "Low", "High", 285);
 
             chkTap = new CheckBox(); chkTap.Text = "Tap to Click";
-            chkTap.Location = new Point(20, 210); chkTap.AutoSize = true;
+            chkTap.Location = new Point(545, 20); chkTap.AutoSize = true;
             chkDragLock = new CheckBox(); chkDragLock.Text = "DragLock";
-            chkDragLock.Location = new Point(20, 235); chkDragLock.AutoSize = true;
-            body.Controls.Add(chkTap); body.Controls.Add(chkDragLock);
-
-            Label l3 = SectionLabel(body, "Tapping Speed", 20, 275);
-            trTapping = MakeSlider(body, 20, 305);
-
+            chkDragLock.Location = new Point(545, 50); chkDragLock.AutoSize = true;
             chkTouchCheck = new CheckBox(); chkTouchCheck.Text = "TouchCheck Enable";
-            chkTouchCheck.Location = new Point(20, 360); chkTouchCheck.AutoSize = true;
+            chkTouchCheck.Location = new Point(545, 80); chkTouchCheck.AutoSize = true;
+            body.Controls.Add(chkTap); body.Controls.Add(chkDragLock);
             body.Controls.Add(chkTouchCheck);
-            Label l4 = SectionLabel(body, "TouchCheck Range (Minimum / Maximum)", 20, 390);
-            trTouchMin = MakeSlider(body, 20, 415);
-            trTouchMax = MakeSlider(body, 20, 455);
 
-            trSpeed.Value = Working.TouchpadSpeed;
-            trSensitivity.Value = Working.TouchSensitivity;
+            Label note = new Label();
+            note.Text = "Applied live: Touchpad Speed (base pointer speed), Pointer Acceleration " +
+                        "(ramps toward raw speed on faster movement), Tapping Speed (tap timeout), " +
+                        "Tap Move Tolerance (tap slop), Tap to Click. Touch Sensitivity and " +
+                        "TouchCheck rows are saved but not yet wired to the driver.";
+            note.Location = new Point(20, 340);
+            note.Size = new Size(670, 52);
+            note.ForeColor = Color.DimGray;
+            body.Controls.Add(note);
+
+            SetBar(trSpeed, Working.TouchpadSpeed);
+            SetBar(trAccel, Working.PointerAcceleration);
+            SetBar(trSensitivity, Working.TouchSensitivity);
+            SetBar(trTapping, Working.TappingSpeed);
+            SetBar(trTapMove, Working.TapMoveTolerance);
+            SetBar(trTouchMin, Working.TouchCheckMin);
+            SetBar(trTouchMax, Working.TouchCheckMax);
             chkTap.Checked = Working.TapToClick;
             chkDragLock.Checked = Working.DragLock;
-            trTapping.Value = Working.TappingSpeed;
             chkTouchCheck.Checked = Working.TouchCheckEnabled;
-            trTouchMin.Value = Working.TouchCheckMin;
-            trTouchMax.Value = Working.TouchCheckMax;
         }
 
-        private Label SectionLabel(Control parent, string text, int x, int y)
+        private TrackBar AddSliderRow(Control parent, string title, string leftCap, string rightCap, int y)
         {
             Label l = new Label();
-            l.Text = text; l.Location = new Point(x, y);
+            l.Text = title;
+            l.Location = new Point(20, y + 7);
+            l.Size = new Size(138, 20);
             l.Font = new Font(Font, FontStyle.Bold);
             parent.Controls.Add(l);
-            return l;
-        }
 
-        private TrackBar MakeSlider(Control parent, int x, int y)
-        {
             TrackBar t = new TrackBar();
             t.Minimum = 0; t.Maximum = 100; t.TickFrequency = 10;
-            t.Location = new Point(x + 60, y); t.Width = 340;
+            t.Location = new Point(160, y);
+            t.Width = 270;
             parent.Controls.Add(t);
+
+            Label a = new Label();
+            a.Text = leftCap; a.Location = new Point(436, y + 7);
+            a.AutoSize = true; a.ForeColor = Color.DimGray;
+            parent.Controls.Add(a);
+            Label b = new Label();
+            b.Text = rightCap; b.Location = new Point(490, y + 7);
+            b.AutoSize = true; b.ForeColor = Color.DimGray;
+            parent.Controls.Add(b);
             return t;
+        }
+
+        private static void SetBar(TrackBar bar, int value)
+        {
+            bar.Value = DriverTuning.Clamp(value, bar.Minimum, bar.Maximum);
         }
 
         protected override void OnDefaults()
         {
             Working.TouchpadSpeed = 50;
+            Working.PointerAcceleration = 40;
             Working.TouchSensitivity = 50;
             Working.TapToClick = true;
             Working.DragLock = true;
             Working.TappingSpeed = 50;
+            Working.TapMoveTolerance = 25;
             Working.TouchCheckEnabled = true;
             Working.TouchCheckMin = 50;
             Working.TouchCheckMax = 50;
-            trSpeed.Value = 50; trSensitivity.Value = 50;
+            SetBar(trSpeed, 50); SetBar(trAccel, 40); SetBar(trSensitivity, 50);
             chkTap.Checked = true; chkDragLock.Checked = true;
-            trTapping.Value = 50; chkTouchCheck.Checked = true;
-            trTouchMin.Value = 50; trTouchMax.Value = 50;
+            SetBar(trTapping, 50); SetBar(trTapMove, 25);
+            chkTouchCheck.Checked = true;
+            SetBar(trTouchMin, 50); SetBar(trTouchMax, 50);
         }
 
         protected override void CollectFromControls()
         {
             Working.TouchpadSpeed = trSpeed.Value;
+            Working.PointerAcceleration = trAccel.Value;
             Working.TouchSensitivity = trSensitivity.Value;
             Working.TapToClick = chkTap.Checked;
             Working.DragLock = chkDragLock.Checked;
             Working.TappingSpeed = trTapping.Value;
+            Working.TapMoveTolerance = trTapMove.Value;
             Working.TouchCheckEnabled = chkTouchCheck.Checked;
             Working.TouchCheckMin = trTouchMin.Value;
             Working.TouchCheckMax = trTouchMax.Value;

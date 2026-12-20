@@ -78,8 +78,18 @@
 #define DLL0508_TRANSFORM_STATUS_VALUE L"TransformStatus"
 #define DLL0508_SCROLL_STEP_VALUE L"ScrollStep"
 #define DLL0508_SCROLL_FLAGS_VALUE L"ScrollFlags"
-#define DLL0508_POINTER_SCALE_VALUE L"PointerScale"
+#define DLL0508_POINTER_SPEED_VALUE L"PointerSpeed"
+#define DLL0508_POINTER_ACCEL_VALUE L"PointerAccel"
 #define DLL0508_TAP_ENABLED_VALUE L"TapEnabled"
+#define DLL0508_TAP_MOVE_MAX_VALUE L"TapMoveMax"
+#define DLL0508_TAP_TIME_MS_VALUE L"TapTimeMs"
+
+/* Live tuning reload (control device \\.\Dll0508Bringup). Re-reads the
+ * tunables above from the service Parameters key and applies them to the
+ * live ISR state without re-running register init or moving the pad out
+ * of its current mode. Used by the Touchpad Settings application. */
+#define DLL0508_RELOAD_SETTINGS_IOCTL \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 /* TransformStatus is a boot-loop brake:
  *   0 = clean / init allowed
@@ -92,13 +102,31 @@
 #define DLL0508_STATUS_ATTEMPT 1u
 #define DLL0508_STATUS_ACTIVE 2u
 
-#define DLL0508_DEFAULT_SCROLL_STEP 80u
-#define DLL0508_DEFAULT_POINTER_SCALE 4u
-#define DLL0508_DEFAULT_TAP_ENABLED 1u
+#define DLL0508_DEFAULT_SCROLL_STEP 80L
+#define DLL0508_DEFAULT_POINTER_SPEED 25L  /* % of raw counts (25 = /4) */
+#define DLL0508_DEFAULT_POINTER_ACCEL 40L  /* % ramp toward 100% on fast moves */
+#define DLL0508_DEFAULT_TAP_ENABLED 1L
+#define DLL0508_DEFAULT_TAP_MOVE_MAX 30L   /* raw counts (~1.1 mm) */
+#define DLL0508_DEFAULT_TAP_TIME_MS 250L
 #define DLL0508_WHEEL_DELTA 120
-/* Tap recognition thresholds (raw ALPS counts / 100 ns ticks). */
-#define DLL0508_TAP_MAX_TICKS (300ULL * 10000ULL) /* 300 ms */
-#define DLL0508_TAP_MOVE_MAX 60L                  /* ~2 mm */
+
+/* Tunable clamps applied whenever settings are read (bring-up or live). */
+#define DLL0508_MIN_SCROLL_STEP 5L
+#define DLL0508_MAX_SCROLL_STEP 500L
+#define DLL0508_MIN_POINTER_SPEED 5L
+#define DLL0508_MAX_POINTER_SPEED 100L
+#define DLL0508_MIN_POINTER_ACCEL 0L
+#define DLL0508_MAX_POINTER_ACCEL 100L
+/* Raw counts in one packet at which acceleration reaches its ceiling. */
+#define DLL0508_POINTER_ACCEL_RANGE 24L
+#define DLL0508_MIN_TAP_MOVE_MAX 5L
+#define DLL0508_MAX_TAP_MOVE_MAX 200L
+#define DLL0508_MIN_TAP_TIME_MS 100L
+#define DLL0508_MAX_TAP_TIME_MS 600L
+/* After a multi-finger contact ends (or a tap is emitted), ignore any
+ * residual contact for this long so a staggered finger lift cannot
+ * produce a second, lower-finger-count click. */
+#define DLL0508_TAP_LOCKOUT_TICKS (60ULL * 10000ULL) /* 60 ms */
 
 #if DBG
 #define DLL0508_DBG(_x_) DbgPrint _x_
@@ -180,10 +208,15 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     volatile LONG StopInit;    /* D0Exit asked the work item to stop */
     BOOLEAN TransformArmed;    /* this boot may attempt init */
 
-    ULONG ScrollStep;
-    ULONG ScrollFlags;         /* bit0 invert vertical, bit1 invert horizontal */
-    ULONG PointerScale;        /* raw counts divisor for single-finger motion */
-    BOOLEAN TapEnabled;        /* 1-finger tap -> left click, 2-finger tap -> right */
+    /* Live-tunable values (InterlockedExchange from the control-device
+     * reload IOCTL; read as plain 32-bit aligned values by the ISR). */
+    volatile LONG ScrollStep;   /* raw counts per wheel notch */
+    volatile LONG ScrollFlags;  /* bit0 invert vertical, bit1 invert horizontal */
+    volatile LONG PointerSpeed; /* % of raw counts for single-finger motion */
+    volatile LONG PointerAccel; /* % acceleration ramp toward raw speed */
+    volatile LONG TapMoveMax;   /* max raw counts of travel still counted as tap */
+    volatile LONG TapTimeMs;    /* max contact duration still counted as tap */
+    volatile LONG TapEnabled;   /* 1-finger tap left, 2-finger right, 3-finger middle */
 
     UCHAR Packet[6];
     ULONG PacketLen;
@@ -192,7 +225,7 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     UCHAR PrevButtons; /* bit0=left bit1=right bit2=middle */
     BOOLEAN PositionValid;
 
-    /* Sub-count motion remainder so PointerScale doesn't lose slow motion. */
+    /* Sub-count motion remainder so PointerSpeed doesn't lose slow motion. */
     LONG MoveAccumX;
     LONG MoveAccumY;
 
@@ -205,6 +238,8 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     BOOLEAN TouchMoved;
     BOOLEAN TouchExpired;
     BOOLEAN TouchButtonSeen;
+    BOOLEAN TouchTapBlocked;  /* contact began inside the post-gesture lockout */
+    ULONGLONG TapLockoutTicks; /* KeQueryInterruptTime() deadline */
 
     /* A v3 position packet with byte4 bit6 set is followed by a bitmap
      * packet; buffer it so the bitmap's finger count applies to it. */
