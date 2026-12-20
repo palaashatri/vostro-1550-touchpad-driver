@@ -145,6 +145,43 @@ int main(void)
               "short packet refuses");
     }
 
+    /* ---- v3 firmware-id validation (command-mode entry) ---- */
+    {
+        const uint8_t id_pinn[3]  = {0x88, 0x07, 0x95};
+        const uint8_t id_rush[3]  = {0x88, 0x08, 0x00};
+        const uint8_t id_b[3]     = {0x88, 0xB2, 0x00};
+        const uint8_t id_73[3]    = {0x73, 0x02, 0x50};
+        const uint8_t id_bad[3]   = {0x88, 0x09, 0x00};
+        const uint8_t id_zero[3]  = {0x00, 0x00, 0x00};
+        CHECK(alps_v3_is_valid_firmware_id(id_pinn) == 1, "fwid 88 07 valid");
+        CHECK(alps_v3_is_valid_firmware_id(id_rush) == 1, "fwid 88 08 valid");
+        CHECK(alps_v3_is_valid_firmware_id(id_b) == 1, "fwid 88 B2 valid");
+        CHECK(alps_v3_is_valid_firmware_id(id_73) == 1, "fwid 73 valid");
+        CHECK(alps_v3_is_valid_firmware_id(id_bad) == 0, "fwid 88 09 rejected");
+        CHECK(alps_v3_is_valid_firmware_id(id_zero) == 0, "fwid zeros rejected");
+    }
+
+    /* ---- v3 bitmap finger count from electrode maps ---- */
+    {
+        /* x: two runs (bits 0-2, 8-10); y: one run -> max = 2 */
+        CHECK(alps_v3_bitmap_finger_count(0x0707, 0x0003) == 2,
+              "bitmap 2 fingers (x runs)");
+        /* x: one run; y: two runs -> max = 2 */
+        CHECK(alps_v3_bitmap_finger_count(0x0007, 0x0303) == 2,
+              "bitmap 2 fingers (y runs)");
+        /* single finger both axes */
+        CHECK(alps_v3_bitmap_finger_count(0x0007, 0x0001) == 1,
+              "bitmap 1 finger");
+        /* three runs on x */
+        CHECK(alps_v3_bitmap_finger_count(0x010101, 0x0001) == 3,
+              "bitmap 3 fingers");
+        /* empty maps -> 0 (fall back to single-touch) */
+        CHECK(alps_v3_bitmap_finger_count(0, 0x0001) == 0,
+              "bitmap empty x -> 0");
+        CHECK(alps_v3_bitmap_finger_count(0x0001, 0) == 0,
+              "bitmap empty y -> 0");
+    }
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

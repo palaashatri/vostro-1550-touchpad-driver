@@ -277,6 +277,53 @@ static inline int alps_decode_v3(const uint8_t p[6], alps_packet_t *out)
 }
 
 /*
+ * alps_v3_is_valid_firmware_id - validate the EC EC EC E9 reply that
+ * confirms command mode (kernel alps_check_valid_firmware_id): the
+ * first byte is 0x73, or 0x88 with second byte 0x07/0x08/0xBx/0xCx.
+ * Register traffic is only safe after this check passes.
+ */
+static inline int alps_v3_is_valid_firmware_id(const uint8_t id[3])
+{
+    if (id[0] == 0x73)
+        return 1;
+    return id[0] == 0x88 &&
+           (id[1] == 0x07 || id[1] == 0x08 ||
+            (id[1] & 0xf0) == 0xb0 || (id[1] & 0xf0) == 0xc0);
+}
+
+/* Count set-bit runs in one bitmap axis (kernel alps_get_bitmap_points). */
+static inline uint32_t alps_bitmap_run_count(uint32_t map)
+{
+    uint32_t fingers = 0;
+    uint32_t prev = 0;
+    while (map) {
+        uint32_t bit = map & 1;
+        if (bit && !prev)
+            fingers++;
+        prev = bit;
+        map >>= 1;
+    }
+    return fingers;
+}
+
+/*
+ * alps_v3_bitmap_finger_count - finger count for a v3 bitmap packet,
+ * from the x/y electrode maps. Fingers can overlap on one axis, so the
+ * kernel uses the maximum run count of either axis. Returns 0 when
+ * either map is empty (caller then falls back to single-touch data).
+ */
+static inline uint32_t alps_v3_bitmap_finger_count(uint32_t x_map,
+                                                   uint32_t y_map)
+{
+    uint32_t fx, fy;
+    if (!x_map || !y_map)
+        return 0;
+    fx = alps_bitmap_run_count(x_map);
+    fy = alps_bitmap_run_count(y_map);
+    return fx > fy ? fx : fy;
+}
+
+/*
  * alps_decode - decode one packet with the decoder selected by probing.
  * Protocols without a decoder here (V4/V5/V7/V8 and the capture-only
  * PinnacleAG 9-byte mode) return 0 so the caller can pass PS/2 bytes
