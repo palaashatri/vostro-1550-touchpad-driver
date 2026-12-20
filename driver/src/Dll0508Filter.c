@@ -1391,89 +1391,62 @@ Dll0508Filter_CmdDpcRoutine(
 }
 
 /*
- * Send one PS/2 byte fire-and-forget (the vendor driver does the same:
- * write-buffer IOCTL, no wait for completion; the ISR hook owns ACK
- * handling). A synchronous send deadlocks here: i8042prt completes
- * the write IRP only after the device ACK arrives in its ISR, but our
- * hook runs first and swallows the ACK byte while collecting replies,
- * so the sender waits forever (observed live 2026-12-16: arm consumed,
- * status=Attempt written, then silence - first F5 send never returned).
- * The one-byte buffer is owned by a WDFMEMORY referenced by the
- * request, so it stays valid until i8042prt consumes it.
+ * Send one PS/2 byte and wait for its ACK. This mirrors the vendor
+ * driver's Apf_SendCmdBytes (evidence/decompiled-apfiltr/functions/
+ * 0x47970.c): WdfIoTargetSendInternalIoctlSynchronously on the default
+ * lower target with a 1-byte WDF_MEMORY_DESCRIPTOR and a bounded
+ * timeout (150 ms). Synchronous send is safe now that the ISR hook
+ * passes 0xFA/0xFE through to i8042prt: i8042prt completes the write
+ * request after seeing the device ACK. (The previous fire-and-forget
+ * attempt timed out every ACK and hid the send NTSTATUS; the earlier
+ * deadlock happened when the hook still swallowed 0xFA.)
  */
-static BOOLEAN
-Dll0508Filter_SendByteFireForget(
-    _In_ PDLL0508_FILTER_CONTEXT Ctx,
-    _In_ UCHAR Command
-    )
-{
-    WDFMEMORY memory = NULL;
-    WDFREQUEST request = NULL;
-    PVOID buffer = NULL;
-    WDF_REQUEST_SEND_OPTIONS options;
-    WDFIOTARGET target = WdfDeviceGetIoTarget(Ctx->DeviceHandle);
-    NTSTATUS status;
-
-    /* WdfMemoryCreate(attributes, pool, tag, size, &Memory, &Buffer). */
-    status = WdfMemoryCreate(WDF_NO_OBJECT_ATTRIBUTES,
-                             NonPagedPool,
-                             1,
-                             sizeof(Command),
-                             &memory,
-                             &buffer);
-    if (!NT_SUCCESS(status)) {
-        return FALSE;
-    }
-    *(PUCHAR)buffer = Command;
-    /* Second argument is an optional WDFIOTARGET (NOT the WDFDEVICE -
-     * passing Ctx->DeviceHandle here was a wrong-type handle and
-     * bugchecked 0x10D(5) on the first manual trigger). */
-    status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES,
-                              target,
-                              &request);
-    if (!NT_SUCCESS(status)) {
-        WdfObjectDelete(memory);
-        return FALSE;
-    }
-    status = WdfIoTargetFormatRequestForInternalIoctl(
-        target,
-        request,
-        IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER,
-        memory,
-        NULL,
-        NULL,
-        NULL);
-    if (!NT_SUCCESS(status)) {
-        WdfObjectDelete(request);
-        WdfObjectDelete(memory);
-        return FALSE;
-    }
-    /* After a successful format the request owns the memory reference;
-     * never delete `memory` separately from here on. SEND_AND_FORGET
-     * transfers request ownership to the framework. */
-    WDF_REQUEST_SEND_OPTIONS_INIT(&options,
-                                  WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET);
-    if (!WdfRequestSend(request, target, &options)) {
-        WdfObjectDelete(request);
-        return FALSE;
-    }
-    return TRUE;
-}
-
-/* Fire one byte, then wait (bounded) for its ACK in the ISR hook.
- * RESEND (0xFE) is handled inside i8042prt's write queue, which owns
- * the byte copy, so only the final ACK matters here. */
 static BOOLEAN
 Dll0508Filter_SendByteWaitAck(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
     _In_ UCHAR Command
     )
 {
+    WDF_MEMORY_DESCRIPTOR input;
+    WDF_REQUEST_SEND_OPTIONS options;
+    WDFIOTARGET target;
+    NTSTATUS status;
     LONG acksBefore = Ctx->TotalAcks;
+    LONG acksAfter;
     ULONG i;
 
-    if (!Dll0508Filter_SendByteFireForget(Ctx, Command)) {
-        DLL0508_DBG(("Dll0508Filter: queue %02x failed\n", Command));
+    target = WdfDeviceGetIoTarget(Ctx->DeviceHandle);
+    if (target == NULL) {
+        (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailStage", 1);
+        (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailStatus", 0);
+        (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailCmd", Command);
+        return FALSE;
+    }
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&input, &Command, sizeof(Command));
+    WDF_REQUEST_SEND_OPTIONS_INIT(&options,
+                                  WDF_REQUEST_SEND_OPTION_TIMEOUT |
+                                  WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
+    options.Timeout = -150LL * 10000; /* 150 ms */
+    status = WdfIoTargetSendInternalIoctlSynchronously(
+        target,
+        NULL,
+        IOCTL_INTERNAL_I8042_MOUSE_WRITE_BUFFER,
+        &input,
+        NULL,
+        &options,
+        NULL);
+    if (!NT_SUCCESS(status)) {
+        DLL0508_DBG(("Dll0508Filter: send %02x status %08x\n",
+                     Command, status));
+        (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailStage", 2);
+        (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailStatus",
+                                            (ULONG)status);
+        (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailCmd",
+                                            Command);
+        (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendAckBefore",
+                                            (ULONG)acksBefore);
+        (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendAckAfter",
+                                            (ULONG)Ctx->TotalAcks);
         return FALSE;
     }
     for (i = 0; i < 150; i++) {
@@ -1482,7 +1455,15 @@ Dll0508Filter_SendByteWaitAck(
         }
         Dll0508Filter_DelayMs(1);
     }
+    acksAfter = Ctx->TotalAcks;
     DLL0508_DBG(("Dll0508Filter: ack timeout for %02x\n", Command));
+    (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailStage", 3);
+    (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailStatus", 0);
+    (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendFailCmd", Command);
+    (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendAckBefore",
+                                        (ULONG)acksBefore);
+    (void)Dll0508Filter_WriteULongValue(Ctx, L"Dll0508SendAckAfter",
+                                        (ULONG)acksAfter);
     return FALSE;
 }
 

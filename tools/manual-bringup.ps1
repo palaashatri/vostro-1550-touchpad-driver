@@ -61,7 +61,7 @@ if ($hadFreq) { New-ItemProperty -Path $srKey -Name 'SystemRestorePointCreationF
 else { Remove-ItemProperty -Path $srKey -Name 'SystemRestorePointCreationFrequency' -ErrorAction SilentlyContinue }
 
 Write-Host '--- registry gates ---'
-foreach ($hn in @('Dll0508HistNext','Dll0508BringupSeq','Dll0508StatusWriteStatus','Dll0508AttemptBoot','Dll0508ProbeE6','Dll0508ProbeE7','Dll0508ProbeEC','Dll0508ProbeClass','Dll0508ProbeResult','Dll0508ProbeE6Valid','Dll0508TransformState') + (0..15 | ForEach-Object { 'Dll0508Hist{0:D2}' -f $_ })) {
+foreach ($hn in @('Dll0508HistNext','Dll0508BringupSeq','Dll0508StatusWriteStatus','Dll0508AttemptBoot','Dll0508ProbeE6','Dll0508ProbeE7','Dll0508ProbeEC','Dll0508ProbeClass','Dll0508ProbeResult','Dll0508ProbeE6Valid','Dll0508TransformState','Dll0508SendFailStage','Dll0508SendFailStatus','Dll0508SendFailCmd','Dll0508SendAckBefore','Dll0508SendAckAfter') + (0..15 | ForEach-Object { 'Dll0508Hist{0:D2}' -f $_ })) {
     Remove-ItemProperty -Path $mech -Name $hn -ErrorAction SilentlyContinue
 }
 New-ItemProperty -Path $mech -Name 'TransformStatus' -Value 0 -PropertyType DWord -Force | Out-Null
@@ -127,5 +127,8 @@ if ($v) {
     }
     Write-Host '--- history (slot order may interleave across incarnations; @N = seconds since boot) ---'
     0..15 | ForEach-Object { $n = 'Dll0508Hist{0:D2}' -f $_; if ($null -ne $v.$n) { "$n=$($v.$n)" } }
+    if ($null -ne $v.Dll0508SendFailStage) {
+        "SEND_FAIL stage=$($v.Dll0508SendFailStage) status=0x{0:X8} cmd=0x{1:X2} ackBefore=$($v.Dll0508SendAckBefore) ackAfter=$($v.Dll0508SendAckAfter)" -f ([uint32]$v.Dll0508SendFailStatus), ([uint32]$v.Dll0508SendFailCmd)
+    }
 }
 Write-Host 'NEXT=If state=active: test 1-finger move/click, then 2-finger scroll. If failed/braked: read history stages above before retrying.'
