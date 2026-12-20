@@ -181,9 +181,14 @@ internal static class Setup
             // Only believe "up to date" if the device really runs our package at this version.
             string cur = DeviceDriverVersion(devs[0]);
             string stk = DeviceStack(devs[0]);
-            if (cur != version || stk.IndexOf("Dll0508Filter", StringComparison.OrdinalIgnoreCase) < 0)
+            // pnputil prints the published name of the staged package ("oemNN.inf"); the device
+            // must have selected exactly that INF (same-version look-alikes don't pass).
+            Match pm = Regex.Match(outp, @"Published Name:\s*(oem\d+\.inf)", RegexOptions.IgnoreCase);
+            string selInf = DeviceInfPath(devs[0]);
+            bool infOk = !pm.Success || string.Equals(pm.Groups[1].Value, selInf, StringComparison.OrdinalIgnoreCase);
+            if (cur != version || !infOk || stk.IndexOf("Dll0508Filter", StringComparison.OrdinalIgnoreCase) < 0)
             {
-                Log("ERROR: pnputil said up-to-date but the device reports driver '" + cur + "' with stack '" + stk + "'; not our " + version + ".");
+                Log("ERROR: pnputil said up-to-date but the device reports driver '" + cur + "' (INF '" + selInf + "') with stack '" + stk + "'; not our " + version + " package " + (pm.Success ? pm.Groups[1].Value : "?") + ".");
                 Log("Restart and run the installer again, or uninstall first.");
                 RestoreGates(prevEnable, prevProbe);
                 return 1;
@@ -266,7 +271,7 @@ internal static class Setup
         // A filter on a live PS/2 stack only takes effect after a restart; always ask for one.
         {
             Log("RESTART REQUIRED to load driver " + version + " (pnputil reboot flag: " + reboot + ").");
-            Log(autoArm
+            Log(autoArm && taskOk
                 ? "After the restart the filter activates itself ~3 minutes after boot. Then open 'Touchpad Settings'."
                 : "After the restart run Start menu > Dell Touchpad > 'Activate touchpad filter', then 'Touchpad Settings'.");
             Log("If the touchpad ever misbehaves: Start menu > Dell Touchpad > Uninstall, or System Restore.");
@@ -277,7 +282,7 @@ internal static class Setup
                 string o; Run("shutdown.exe", "/r /t 30 /c \"Restarting to finish Dell touchpad driver install\"", out o);
                 Log("Restarting in 30 seconds (shutdown /a cancels).");
             }
-            return 3010;
+            return taskOk ? 3010 : 4;   // 4 = installed, restart needed, but the boot task step failed
         }
     }
 
@@ -305,7 +310,8 @@ internal static class Setup
             string bootId = BootId();
             string armedBoot = null;
             using (RegistryKey s = Registry.LocalMachine.OpenSubKey(StateKey)) { if (s != null) armedBoot = s.GetValue("ArmedBoot") as string; }
-            if (status == 2 && state == "active" && armedBoot == bootId) { Log("Already active in this boot (TransformStatus=2). Nothing to do."); return 0; }
+            // /resetbrake always re-runs the activation: live state can differ from the registry (e.g. after resume).
+            if (!resetBrake && status == 2 && state == "active" && armedBoot == bootId) { Log("Already active in this boot (TransformStatus=2). Nothing to do."); return 0; }
             if (status != 0 && !resetBrake)
             {
                 Log("ABORT: boot-loop brake set (TransformStatus=" + status + "). A previous attempt may have crashed. Re-run '/arm /resetbrake' if you are sure.");
@@ -673,6 +679,13 @@ internal static class Setup
         }
     }
 
+    static string DeviceInfPath(string id)
+    {
+        string o;
+        Run("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"(Get-PnpDeviceProperty -InstanceId '" + id.Replace("'", "''") + "' -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue).Data\"", out o);
+        return o.Trim();
+    }
+
     static string DeviceDriverVersion(string id)
     {
         string o;
@@ -704,7 +717,9 @@ internal static class Setup
     static bool DeleteArmTask()
     {
         string o;
-        if (Run("schtasks.exe", "/Query /TN \"" + TaskName + "\"", out o) != 0) { Log("Boot task not present."); return true; }
+        // List all tasks: a failed query is an error, a successful one without our name means absent.
+        if (Run("schtasks.exe", "/Query /FO CSV /NH", out o) != 0) { Log("Could not query scheduled tasks: " + o.Trim()); return false; }
+        if (o.IndexOf("\\" + TaskName + "\"", StringComparison.OrdinalIgnoreCase) < 0) { Log("Boot task not present."); return true; }
         int r = Run("schtasks.exe", "/Delete /F /TN \"" + TaskName + "\"", out o);
         Log("Boot task delete -> " + r + " " + o.Trim());
         return r == 0;
