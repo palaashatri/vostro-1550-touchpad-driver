@@ -11,7 +11,22 @@ marked as feedback or hypothesis.
 
 ---
 
-## 1. Live state snapshot (verified 2026-12-20 16:56 IST)
+## 1. Live state snapshot
+
+### Update 2026-12-21 (supersedes the 1.1.7.0 snapshot below where they differ)
+
+| Item | Value |
+|---|---|
+| Device driver | **1.1.10.0**, published `oem2.inf`, stack `mouclass -> Dll0508Filter -> i8042prt -> ACPI` |
+| Bring-up | `transform-active`, `TransformStatus=2` (armed automatically by the installer's boot task at 22:06 after a full uninstall -> restart -> reinstall -> restart cycle) |
+| Installer | `Dell0508-Touchpad-Setup-1.1.10.0.exe` (combined driver + settings app), GitHub pre-release `v1.1.10.0`, built from `4bb5c94`; merged to `main` via PR #20 (`5daba31`) |
+| Settings app | Installed at `%ProgramFiles%\Dell Touchpad Settings` (Start Menu + public Desktop shortcut) |
+| Physical feedback | Pointer felt "a bit too sensitive" (tunable via `PointerSpeed`/`PointerAccel` in the app); no other results recorded yet |
+| Not verified | The full uninstall/reinstall cycle was run on the first installer build only; later installer fixes were checked by compile plus same-version reinstall runs |
+
+The tables below describe the 1.1.7.0 snapshot and are kept for history.
+
+### Snapshot as of 2026-12-20 16:56 IST (1.1.7.0)
 
 | Item | Value |
 |---|---|
@@ -123,6 +138,8 @@ marked as feedback or hypothesis.
 | 1.1.7.0 | `PointerSpeed` (percent) + `PointerAccel` ramp replacing `PointerScale`; `TapMoveMax`/`TapTimeMs` tunables (defaults 30 counts / 250 ms); post-gesture tap lockout; multi-finger count from bitmap firmware count; live settings-reload IOCTL `0x222004`; GUI wired to driver Parameters + natural-scroll checkboxes; app manifest requireAdministrator | ident + full v3 OK 16:54 | **Pending user test** (section 4) |
 
 | 1.1.8.0 | Review fixes (issues #2-#13, #17): non-pageable control IOCTL; D0Entry clears transform; FF reset on failed init; transform ISR passes ACK/RESEND (at packet boundary) and i8042prt reset traffic through; transform armed before F4; context pointer set in PrepareHardware + cleared on cleanup; wheel clamp; `manual-bringup.ps1 -ResetBrake` | CI run `50624884576` on `ccc8e2f`, restore point #28, installed 18:00, bring-up auto-run 18:03: `transform-active`, `TransformStatus=2` | **Pending user test** |
+| 1.1.9.0 | Review fixes (#7, #9, #14, #15, #18): control device deleted with the last filter device and recreated by AddDevice; `F2` 1-byte reply accounted and `STATUS_TIMEOUT` rejected; v3 trackstick recognised before the bitmap test; settings app label/default/clamp fixes; CI builds the app | CI-built | Superseded by 1.1.10.0 |
+| 1.1.10.0 | Aborted-retrigger handling: restore stock mode (retried once), keep decoder protocol and arm decoder before `F4` | `transform-active`, `TransformStatus=2` after installer reinstall + boot-task arm | Installed; user reported pointer slightly too sensitive (tunable) |
 
 **Correction to section 2:** safeguard 5 (brake) is enforced by `manual-bringup.ps1`
 (refuses unless `-ResetBrake` when `TransformStatus != 0`); the driver itself
@@ -225,7 +242,14 @@ Then:
 
 ## 6. Next steps (ordered)
 
-1. **User test of 1.1.7.0** (live now): pointer feel at several
+0. **Status 2026-12-21:** 1.1.10.0 is live via the combined installer. Open
+   items: driver lifecycle review threads from PR #20 (control-device lock,
+   D0Exit race on fallback activations, FF-reply/decoder restore) need hardware
+   validation; Phase 2b features in issue #19 are not implemented; settings-app
+   pointer-speed range (50 vs 100) and HKCU-vs-admin hive writes (issue #15)
+   remain; scheduled task `ClaudeElevatedRunner` and the
+   `ClaudeDesktopAutoStart` Run key are dev scaffolding to remove when done.
+1. **User test of 1.1.7.0** (superseded by 1.1.10.0): pointer feel at several
    `PointerSpeed`/`PointerAccel` combinations, tap precision
    (`TapMoveMax`/`TapTimeMs`), 1/2/3-finger taps, two-finger swipe vs
    right-click misclassification, vertical + horizontal scroll, natural
