@@ -112,7 +112,7 @@ The tables below describe the 1.1.7.0 snapshot and are kept for history.
    clears ACTIVE, bugcheck leaves it set.
 6. **Two-stage bring-up.** `manual-bringup.ps1` without `-Full` runs
    identification only (`EnableTransform=0`); register writes + transform need
-   `-Full`. Every trigger creates its own restore point.
+   `-Full`. Every manual trigger creates its own restore point (the boot task is limited to one per 24 h, see 1).
 7. **Probed protocol only.** Transform consumes packets only when
    `TransformActive` AND `Proto == ALPS_PROTO_V3` AND `TransformActive` was set
    only after identification + register init succeeded. Unknown protocol/
