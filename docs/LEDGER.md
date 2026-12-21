@@ -86,12 +86,13 @@ The tables below describe the 1.1.7.0 snapshot and are kept for history.
    Scripts bypass the frequency limit (`SystemRestorePointCreationFrequency=0`
    temporarily, restored afterwards) and **abort** if checkpoint creation
    fails. Latest points: #25 before 1.1.7 install, #26 before full bring-up.
+   **Exception (installer boot task only):** the automatic `Setup.exe /arm /auto`\n   run skips creating a restore point if the last arm restore point was\n   recorded less than 24 hours earlier (`LastArmRestorePointUtc`); manual arms\n   and installs always create one.
 2. **Install leaves the driver inert.** The installer writes `EnableTransform=0`,
    `ProbeOnConnect=0`, `TransformStatus=0` before `pnputil`; a reboot after
-   install cannot send PS/2 commands or enter command mode by itself.
-3. **Manual-only bring-up.** Only the control-device IOCTL
+   install cannot send PS/2 commands or enter command mode by itself.\n   (Since the combined installer, the boot task below arms the driver after\n   startup, so the touchpad comes up active without manual action.)
+3. **Control-device-only bring-up.** Only the control-device IOCTL
    (`\\.\Dll0508Bringup`, `0x222000`) enqueues the work item. No PnP/boot
-   callback ever sends device commands (eliminates the 2026-12-16 boot loop).
+   callback ever sends device commands (eliminates the 2026-12-16 boot loop).\n   The IOCTL is issued by manual-bringup.ps1 or, if installed via Setup.exe,\n   by the scheduled task Dell0508 Touchpad Arm (SYSTEM, 3 min after boot,\n   Setup.exe /arm /auto /quiet), which waits for 180 s uptime and honours the\n   boot-loop brake (refuses if TransformStatus != 0 unless /resetbrake).\n   Disable with Setup.exe /noautoarm.
 4. **One-shot arm read+cleared+flushed before any command.**
    `ProbeOnConnect` is read, written to 0, and `ZwFlushKey`'d before `F5`;
    failure fails closed (no probe).
