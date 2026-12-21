@@ -96,6 +96,11 @@ static WDFDRIVER g_DriverHandle;
  * EvtDeviceSurpriseRemoval clearing g_CurrentCtx, so the trigger can
  * never dereference a context whose device is being torn down. */
 static KSPIN_LOCK g_CtxLock;
+/* Driver-wide control device (\\.\Dll0508Bringup) and the number of live
+ * filter devices; the control device is deleted with the last filter
+ * device and recreated by the next EvtDeviceAdd. */
+static volatile PVOID g_ControlDevice;
+static volatile LONG g_FilterDeviceCount;
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
 static VOID
@@ -154,7 +159,8 @@ Dll0508Filter_ClearCurrentCtx(_In_ PDLL0508_FILTER_CONTEXT Ctx)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceReleaseHardware)
 #pragma alloc_text(PAGE, Dll0508Filter_EvtDeviceSurpriseRemoval)
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
-#pragma alloc_text(PAGE, Dll0508Filter_EvtControlDeviceIoControl)
+/* EvtControlDeviceIoControl is deliberately NOT pageable: it raises to
+ * DISPATCH_LEVEL under g_CtxLock (issue: paged code at DISPATCH). */
 #pragma alloc_text(PAGE, Dll0508Filter_EvtProbeWorkItem)
 #endif
 #endif
@@ -185,6 +191,79 @@ Dll0508Filter_RecordControlSetup(
     RtlInitUnicodeString(&name, L"Dll0508ControlStatus");
     (void)WdfRegistryAssignULong(key, &name, (ULONG)Status);
     WdfRegistryClose(key);
+}
+#endif
+
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+/* Creates \\.\Dll0508Bringup (see rules below). Safe to call again after the
+ * control device was deleted with the last filter device. */
+static VOID
+Dll0508Filter_CreateControlDevice(_In_ WDFDRIVER Driver)
+{
+    PWDFDEVICE_INIT controlInit;
+    WDFDEVICE controlDevice = NULL;
+    WDF_IO_QUEUE_CONFIG controlQueueConfig;
+    NTSTATUS controlStatus;
+    DECLARE_CONST_UNICODE_STRING(
+        sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    DECLARE_CONST_UNICODE_STRING(
+        ntDeviceName, L"\\Device\\Dll0508Bringup");
+    DECLARE_CONST_UNICODE_STRING(
+        symlink, L"\\DosDevices\\Dll0508Bringup");
+
+    controlInit = WdfControlDeviceInitAllocate(Driver, &sddl);
+    if (controlInit == NULL) {
+        Dll0508Filter_RecordControlSetup(Driver, 1,
+                                         STATUS_INSUFFICIENT_RESOURCES);
+    } else {
+        controlStatus = WdfDeviceInitAssignName(controlInit,
+                                                &ntDeviceName);
+        Dll0508Filter_RecordControlSetup(Driver, 2, controlStatus);
+        if (!NT_SUCCESS(controlStatus)) {
+            WdfDeviceInitFree(controlInit);
+        } else {
+            controlStatus = WdfDeviceCreate(&controlInit,
+                                            WDF_NO_OBJECT_ATTRIBUTES,
+                                            &controlDevice);
+            Dll0508Filter_RecordControlSetup(Driver, 3,
+                                             controlStatus);
+            if (!NT_SUCCESS(controlStatus)) {
+                WdfDeviceInitFree(controlInit);
+            } else {
+                controlStatus = WdfDeviceCreateSymbolicLink(controlDevice,
+                                                            &symlink);
+                Dll0508Filter_RecordControlSetup(Driver, 4,
+                                                 controlStatus);
+                if (NT_SUCCESS(controlStatus)) {
+                    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
+                        &controlQueueConfig, WdfIoQueueDispatchSequential);
+                    controlQueueConfig.EvtIoDeviceControl =
+                        Dll0508Filter_EvtControlDeviceIoControl;
+                    controlStatus = WdfIoQueueCreate(
+                        controlDevice,
+                        &controlQueueConfig,
+                        WDF_NO_OBJECT_ATTRIBUTES,
+                        WDF_NO_HANDLE);
+                    Dll0508Filter_RecordControlSetup(Driver, 5,
+                                                     controlStatus);
+                }
+                if (!NT_SUCCESS(controlStatus)) {
+                    /* Partially built (link or queue failed): delete it so
+                     * a later EvtDeviceAdd can retry under the same name
+                     * instead of colliding with a half-made object. */
+                    WdfObjectDelete(controlDevice);
+                } else {
+                    WdfControlFinishInitializing(controlDevice);
+                }
+                if (NT_SUCCESS(controlStatus)) {
+                    (void)InterlockedExchangePointer(
+                        (PVOID volatile *)&g_ControlDevice, controlDevice);
+                    Dll0508Filter_RecordControlSetup(Driver, 6,
+                                                     STATUS_SUCCESS);
+                }
+            }
+        }
+    }
 }
 #endif
 
@@ -223,63 +302,8 @@ DriverEntry(
      *    (the framework delivers no I/O before that call).
      * Never fails DriverEntry; if setup fails only the user-mode
      * trigger is lost (still zero boot-time sends). */
-    {
-        PWDFDEVICE_INIT controlInit;
-        WDFDEVICE controlDevice;
-        WDF_IO_QUEUE_CONFIG controlQueueConfig;
-        NTSTATUS controlStatus;
-        DECLARE_CONST_UNICODE_STRING(
-            sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-        DECLARE_CONST_UNICODE_STRING(
-            ntDeviceName, L"\\Device\\Dll0508Bringup");
-        DECLARE_CONST_UNICODE_STRING(
-            symlink, L"\\DosDevices\\Dll0508Bringup");
+    Dll0508Filter_CreateControlDevice(g_DriverHandle);
 
-        controlInit = WdfControlDeviceInitAllocate(g_DriverHandle, &sddl);
-        if (controlInit == NULL) {
-            Dll0508Filter_RecordControlSetup(g_DriverHandle, 1,
-                                             STATUS_INSUFFICIENT_RESOURCES);
-        } else {
-            controlStatus = WdfDeviceInitAssignName(controlInit,
-                                                    &ntDeviceName);
-            Dll0508Filter_RecordControlSetup(g_DriverHandle, 2, controlStatus);
-            if (!NT_SUCCESS(controlStatus)) {
-                WdfDeviceInitFree(controlInit);
-            } else {
-                controlStatus = WdfDeviceCreate(&controlInit,
-                                                WDF_NO_OBJECT_ATTRIBUTES,
-                                                &controlDevice);
-                Dll0508Filter_RecordControlSetup(g_DriverHandle, 3,
-                                                 controlStatus);
-                if (!NT_SUCCESS(controlStatus)) {
-                    WdfDeviceInitFree(controlInit);
-                } else {
-                    controlStatus = WdfDeviceCreateSymbolicLink(controlDevice,
-                                                                &symlink);
-                    Dll0508Filter_RecordControlSetup(g_DriverHandle, 4,
-                                                     controlStatus);
-                    if (NT_SUCCESS(controlStatus)) {
-                        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
-                            &controlQueueConfig, WdfIoQueueDispatchSequential);
-                        controlQueueConfig.EvtIoDeviceControl =
-                            Dll0508Filter_EvtControlDeviceIoControl;
-                        controlStatus = WdfIoQueueCreate(
-                            controlDevice,
-                            &controlQueueConfig,
-                            WDF_NO_OBJECT_ATTRIBUTES,
-                            WDF_NO_HANDLE);
-                        Dll0508Filter_RecordControlSetup(g_DriverHandle, 5,
-                                                         controlStatus);
-                    }
-                    WdfControlFinishInitializing(controlDevice);
-                    if (NT_SUCCESS(controlStatus)) {
-                        Dll0508Filter_RecordControlSetup(g_DriverHandle, 6,
-                                                         STATUS_SUCCESS);
-                    }
-                }
-            }
-        }
-    }
 #endif
     return status;
 }
@@ -678,6 +702,32 @@ Dll0508Filter_DelayMs(_In_ LONG Milliseconds)
 }
 #endif /* DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM */
 
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+/* Device-object cleanup: guarantees the global incarnation pointer never
+ * dangles, even when PrepareHardware/ReleaseHardware never ran (e.g. the
+ * lower stack failed to start). May run at DISPATCH_LEVEL. */
+static VOID
+Dll0508Filter_EvtDeviceCleanup(_In_ WDFOBJECT Object)
+{
+    Dll0508Filter_ClearCurrentCtx(FilterGetData((WDFDEVICE)Object));
+
+    /* Last filter device gone: delete the driver-wide control device so
+     * \\.\Dll0508Bringup disappears and the driver can unload on
+     * uninstall/update. WdfObjectDelete on a control device needs
+     * PASSIVE_LEVEL; if the framework ever calls this at DISPATCH we
+     * simply skip (the unload then waits for the next reboot, as before). */
+    if (InterlockedDecrement(&g_FilterDeviceCount) == 0 &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        WDFDEVICE control = (WDFDEVICE)InterlockedExchangePointer(
+            (PVOID volatile *)&g_ControlDevice, NULL);
+
+        if (control != NULL) {
+            WdfObjectDelete(control);
+        }
+    }
+}
+#endif
+
 NTSTATUS
 Dll0508Filter_EvtDeviceAdd(
     _In_ WDFDRIVER Driver,
@@ -714,12 +764,24 @@ Dll0508Filter_EvtDeviceAdd(
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes,
                                             DLL0508_FILTER_CONTEXT);
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    deviceAttributes.EvtCleanupCallback = Dll0508Filter_EvtDeviceCleanup;
+#endif
 
     status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &device);
     if (!NT_SUCCESS(status)) {
         DLL0508_DBG(("Dll0508Filter: WdfDeviceCreate failed 0x%x\n", status));
         return status;
     }
+
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    /* Counted from here on: the cleanup callback (which decrements) now
+     * exists for this device even if a later step fails. */
+    InterlockedIncrement(&g_FilterDeviceCount);
+    if (g_ControlDevice == NULL) {
+        Dll0508Filter_CreateControlDevice(Driver);
+    }
+#endif
 
     /* Parallel dispatch is required for PS/2 port filters: i8042prt
      * sends the hook/connect requests synchronously to the top of the
@@ -959,7 +1021,6 @@ Dll0508Filter_EvtControlDeviceIoControl(
     UNREFERENCED_PARAMETER(Queue);
     UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
-    PAGED_CODE();
 
     if (IoControlCode == DLL0508_TRIGGER_BRINGUP_IOCTL) {
         KeAcquireSpinLock(&g_CtxLock, &oldIrql);
@@ -1020,6 +1081,12 @@ Dll0508Filter_EvtDeviceD0Entry(
          * trigger after resume. */
         InterlockedExchange(&ctx->StopInit, 0);
         InterlockedExchange(&ctx->InitStarted, 0);
+        /* After a power cycle i8042prt resets the pad to stock mode, so
+         * a stale TransformActive (set by a bring-up that raced D0Exit)
+         * would swallow the reset bytes. Always start inactive. */
+        InterlockedExchange(&ctx->TransformActive, 0);
+        ctx->PacketLen = 0;
+        ctx->MultiPending = FALSE;
     }
 #else
     UNREFERENCED_PARAMETER(Device);
@@ -1080,10 +1147,16 @@ Dll0508Filter_EvtDevicePrepareHardware(
     _In_ WDFCMRESLIST ResourcesTranslated
     )
 {
-    UNREFERENCED_PARAMETER(Device);
     UNREFERENCED_PARAMETER(ResourcesRaw);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
     PAGED_CODE();
+#if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
+    /* Re-publish the current incarnation after a stop/start rebalance
+     * (ReleaseHardware clears it). */
+    Dll0508Filter_SetCurrentCtx(FilterGetData(Device));
+#else
+    UNREFERENCED_PARAMETER(Device);
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -1442,6 +1515,12 @@ Dll0508Filter_ReportPosition(
                 wheelX--;
                 Ctx->ScrollAccumX += step;
             }
+            /* WheelDelta is a 16-bit signed value: 120 * 274 would wrap
+             * and reverse direction. Clamp to +-273 notches per packet. */
+            if (wheelY > 273) wheelY = 273;
+            if (wheelY < -273) wheelY = -273;
+            if (wheelX > 273) wheelX = 273;
+            if (wheelX < -273) wheelX = -273;
             if (wheelY != 0) {
                 Dll0508Filter_QueueInput(
                     Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
@@ -1550,8 +1629,10 @@ Dll0508Filter_IsrHook(
 
     UNREFERENCED_PARAMETER(CurrentOutput);
     UNREFERENCED_PARAMETER(StatusByte);
-    UNREFERENCED_PARAMETER(MouseState);
     UNREFERENCED_PARAMETER(ResetSubState);
+#if !DLL0508_ENABLE_TRANSFORM
+    UNREFERENCED_PARAMETER(MouseState);
+#endif
 
     /* Observe: stash the byte. Runs at the mouse ISR's IRQL, so only
      * interlocked scalar ops and preallocated memory are used here. */
@@ -1635,6 +1716,19 @@ Dll0508Filter_IsrHook(
         DataByte != NULL &&
         CurrentInput != NULL && ctx->QueueMousePacket != NULL) {
         alps_packet_t pkt;
+
+        /* Command-protocol and reset traffic must reach i8042prt or its
+         * write queue stalls / a device reset never completes. 0xFA and
+         * 0xFE can never start a valid v3 packet (first byte needs
+         * (b & 0xC8) == 0x08), so at a packet boundary they are protocol
+         * bytes. While i8042prt itself is mid-sequence (reset: AA 00
+         * follow the ACK) its MouseState is non-idle: pass everything. */
+        if ((ctx->PacketLen == 0 &&
+             (*DataByte == 0xFA || *DataByte == 0xFE)) ||
+            (MouseState != NULL && (ULONG)(*MouseState) != 0)) {
+            *ContinueProcessing = TRUE;
+            return result;
+        }
 
         if (ctx->PacketLen >= sizeof(ctx->Packet)) {
             ctx->PacketLen = 0;
@@ -1889,10 +1983,23 @@ Dll0508Filter_SendWithReplies(
     NTSTATUS status;
     ULONG i;
     ULONG copyCount;
+    ULONG extra = 0;
+
+    /* Each GETINFO-style F2 (ALPS nibble 0xA) answers with one device-ID
+     * byte ahead of the real reply. Count and skip those, otherwise the
+     * reply window is off by one and the register read fails. */
+    for (i = 0; i < Count; i++) {
+        if (Commands[i] == 0xF2) {
+            extra++;
+        }
+    }
+    if (ExpectedReplies + extra > ARRAYSIZE(Ctx->CmdReply)) {
+        return FALSE;
+    }
 
     KeClearEvent(&Ctx->CmdEvent);
     InterlockedExchange(&Ctx->CmdReceived, 0);
-    Ctx->CmdExpected = (LONG)ExpectedReplies;
+    Ctx->CmdExpected = (LONG)(ExpectedReplies + extra);
     InterlockedExchange(&Ctx->CmdState, 1);
 
     for (i = 0; i < Count; i++) {
@@ -1912,15 +2019,15 @@ Dll0508Filter_SendWithReplies(
                                    FALSE,
                                    &timeout);
     InterlockedExchange(&Ctx->CmdState, 0);
-    if (!NT_SUCCESS(status) ||
-        Ctx->CmdReceived < (LONG)ExpectedReplies) {
+    if (status != STATUS_SUCCESS ||
+        Ctx->CmdReceived < (LONG)(ExpectedReplies + extra)) {
         return FALSE;
     }
     copyCount = ExpectedReplies;
     if (copyCount > ReplyCapacity) {
         copyCount = ReplyCapacity;
     }
-    RtlCopyMemory(Replies, Ctx->CmdReply, copyCount);
+    RtlCopyMemory(Replies, &Ctx->CmdReply[extra], copyCount);
     return TRUE;
 }
 
@@ -2050,6 +2157,40 @@ Dll0508Filter_IsSuperseded(_In_ PDLL0508_FILTER_CONTEXT Ctx)
     return g_CurrentCtx != (PVOID)Ctx;
 }
 
+#if DLL0508_ENABLE_TRANSFORM
+/* Clear all per-contact transform state. Called with the transform
+ * inactive, immediately before it is armed. */
+static VOID
+Dll0508Filter_ResetTransformState(_In_ PDLL0508_FILTER_CONTEXT ctx)
+{
+    ctx->PacketLen = 0;
+    ctx->PrevX = 0;
+    ctx->PrevY = 0;
+    ctx->PrevButtons = 0;
+    ctx->PositionValid = FALSE;
+    ctx->MoveAccumX = 0;
+    ctx->MoveAccumY = 0;
+    ctx->TouchActive = FALSE;
+    ctx->TouchMaxFingers = 0;
+    ctx->TouchStartX = 0;
+    ctx->TouchStartY = 0;
+    ctx->TouchStartTicks = 0;
+    ctx->TouchMoved = FALSE;
+    ctx->TouchExpired = FALSE;
+    ctx->TouchButtonSeen = FALSE;
+    ctx->TouchTapBlocked = FALSE;
+    ctx->TapLockoutTicks = 0;
+    ctx->MultiPending = FALSE;
+    ctx->FingerCount = 0;
+    ctx->ScrollActive = FALSE;
+    ctx->ScrollAccumX = 0;
+    ctx->ScrollAccumY = 0;
+    InterlockedExchange(&ctx->ValidPackets, 0);
+    InterlockedExchange(&ctx->SyncErrors, 0);
+    InterlockedExchange(&ctx->WheelEvents, 0);
+}
+#endif
+
 static VOID Dll0508Filter_BringupMain(_In_ PDLL0508_FILTER_CONTEXT Ctx);
 
 VOID
@@ -2095,6 +2236,8 @@ Dll0508Filter_BringupMain(
 #if DLL0508_ENABLE_TRANSFORM
     BOOLEAN enableTransform = FALSE;
     BOOLEAN statusArmed = FALSE;
+    LONG wasActive = 0;
+    alps_proto_t prevProto = ctx->Proto;
     ULONG transformStatus = DLL0508_STATUS_IDLE;
 #endif
 
@@ -2174,6 +2317,14 @@ Dll0508Filter_BringupMain(
         Dll0508Filter_ProbeStage(ctx, L"wi-superseded-mid", STATUS_SUCCESS);
         return;
     }
+#if DLL0508_ENABLE_TRANSFORM
+    /* A retrigger while the transform is live must hand command/ACK
+     * traffic back to i8042prt's normal path for the duration of the
+     * run; the transform is re-armed only after a successful init. */
+    wasActive = InterlockedExchange(&ctx->TransformActive, 0);
+    ctx->PacketLen = 0;
+    ctx->MultiPending = FALSE;
+#endif
     /* Disable data reporting while we talk to the pad. */
     {
         BOOLEAN f5Ok;
@@ -2185,6 +2336,14 @@ Dll0508Filter_BringupMain(
                                  f5Ok ? STATUS_SUCCESS
                                       : STATUS_UNSUCCESSFUL);
         if (!f5Ok) {
+#if DLL0508_ENABLE_TRANSFORM
+            /* Nothing was changed on the pad: if it was transforming,
+             * re-arm the decoder BEFORE F4 so no packet slips through
+             * to the stock parser (hardware and decoder stay matched). */
+            if (wasActive && !ctx->StopInit) {
+                InterlockedExchange(&ctx->TransformActive, 1);
+            }
+#endif
             (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
 #if DLL0508_ENABLE_TRANSFORM
             (void)Dll0508Filter_ProbeWriteValue(ctx,
@@ -2220,6 +2379,9 @@ Dll0508Filter_BringupMain(
             ? TRUE : FALSE;
         proto = alps_classify(ctx->ProbeE7Ok ? ctx->ProbeE7 : NULL,
                               ctx->ProbeECOk ? ctx->ProbeEC : NULL);
+#if DLL0508_ENABLE_TRANSFORM
+        prevProto = ctx->Proto;
+#endif
         ctx->Proto = proto;
 
         DLL0508_DBG(("Dll0508Filter: probe E6ok=%d %02x %02x %02x | "
@@ -2332,43 +2494,54 @@ Dll0508Filter_BringupMain(
                          Dll0508Filter_SendNoReply(ctx, rateCmd,
                                                    ARRAYSIZE(rateCmd)) &&
                          Dll0508Filter_SendNoReply(ctx, rateVal,
-                                                   ARRAYSIZE(rateVal)) &&
-                         Dll0508Filter_SendEnumCmd(ctx, 0xF4);
+                                                   ARRAYSIZE(rateVal));
                 if (initOk) {
-                    inCmdMode = FALSE;
+                    /* Arm the transform BEFORE F4 so the first absolute
+                     * packet after the pad starts streaming is already
+                     * consumed (otherwise i8042prt would parse a v3
+                     * packet as PS/2 and stick buttons down). */
+                    Dll0508Filter_ResetTransformState(ctx);
+                    InterlockedExchange(&ctx->TransformActive, 1);
+                    initOk = Dll0508Filter_SendEnumCmd(ctx, 0xF4);
+                    if (!initOk) {
+                        InterlockedExchange(&ctx->TransformActive, 0);
+                    } else {
+                        inCmdMode = FALSE;
+                    }
                 }
             }
         }
 
+        /* D0Exit may have raced the register chain. Publish ACTIVE, then
+         * re-check StopInit: D0Exit sets StopInit before clearing
+         * TransformActive, so either we see StopInit here or D0Exit's
+         * clear lands after our set - never a stale active transform. */
+        if (initOk && ctx->StopInit) {
+            InterlockedExchange(&ctx->TransformActive, 0);
+            /* Power-down, not a crash: the resume reset restores stock
+             * mode, so do not leave the boot-loop brake armed. */
+            (void)Dll0508Filter_WriteULongValue(
+                ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_IDLE);
+            Dll0508Filter_ProbeStage(ctx, L"wi-stopped-mid-init",
+                                     STATUS_UNSUCCESSFUL);
+            return;
+        }
+
         if (initOk) {
-            ctx->PacketLen = 0;
-            ctx->PrevX = 0;
-            ctx->PrevY = 0;
-            ctx->PrevButtons = 0;
-            ctx->PositionValid = FALSE;
-            ctx->MoveAccumX = 0;
-            ctx->MoveAccumY = 0;
-            ctx->TouchActive = FALSE;
-            ctx->TouchMaxFingers = 0;
-            ctx->TouchStartX = 0;
-            ctx->TouchStartY = 0;
-            ctx->TouchStartTicks = 0;
-            ctx->TouchMoved = FALSE;
-            ctx->TouchExpired = FALSE;
-            ctx->TouchButtonSeen = FALSE;
-            ctx->TouchTapBlocked = FALSE;
-            ctx->TapLockoutTicks = 0;
-            ctx->MultiPending = FALSE;
-            ctx->FingerCount = 0;
-            ctx->ScrollActive = FALSE;
-            ctx->ScrollAccumX = 0;
-            ctx->ScrollAccumY = 0;
-            InterlockedExchange(&ctx->ValidPackets, 0);
-            InterlockedExchange(&ctx->SyncErrors, 0);
-            InterlockedExchange(&ctx->WheelEvents, 0);
-            InterlockedExchange(&ctx->TransformActive, 1);
             (void)Dll0508Filter_WriteULongValue(
                 ctx, DLL0508_TRANSFORM_STATUS_VALUE, DLL0508_STATUS_ACTIVE);
+            if (ctx->StopInit) {
+                /* D0Exit landed between the check above and the ACTIVE
+                 * write: it saw ATTEMPT and left it. Reconcile now so a
+                 * clean power-down does not leave a stale ACTIVE brake. */
+                InterlockedExchange(&ctx->TransformActive, 0);
+                (void)Dll0508Filter_WriteULongValue(
+                    ctx, DLL0508_TRANSFORM_STATUS_VALUE,
+                    DLL0508_STATUS_IDLE);
+                Dll0508Filter_ProbeStage(ctx, L"wi-stopped-mid-init",
+                                         STATUS_UNSUCCESSFUL);
+                return;
+            }
             Dll0508Filter_ProbeStage(ctx, L"transform-active",
                                      STATUS_SUCCESS);
             (void)Dll0508Filter_ProbeWriteValue(ctx,
@@ -2387,6 +2560,21 @@ Dll0508Filter_BringupMain(
             if (inCmdMode) {
                 (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
             }
+            if (statusArmed || wasActive) {
+                /* Register writes may already have put the pad in
+                 * absolute mode: a full reset (FF -> FA AA 00) is the
+                 * only way back to stock PS/2 streaming. */
+                static const UCHAR resetCmd[] = { 0xFF };
+                UCHAR resetReply[2];
+
+                if (!Dll0508Filter_SendWithReplies(
+                        ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
+                        resetReply, sizeof(resetReply))) {
+                    (void)Dll0508Filter_SendWithReplies(
+                        ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
+                        resetReply, sizeof(resetReply));
+                }
+            }
             (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
         }
         (void)Dll0508Filter_ProbeWriteValue(ctx, L"Dll0508TransformState",
@@ -2403,6 +2591,34 @@ Dll0508Filter_BringupMain(
         if (inCmdMode) {
             (void)Dll0508Filter_SendEnumCmd(ctx, 0xEA);
         }
+#if DLL0508_ENABLE_TRANSFORM
+        if (wasActive) {
+            /* The transform was live (pad in absolute mode) and this
+             * retrigger did not re-arm it: reset the pad to stock mode so
+             * hardware and packet parser stay matched. */
+            static const UCHAR resetCmd[] = { 0xFF };
+            UCHAR resetReply[2];
+
+            BOOLEAN resetOk = Dll0508Filter_SendWithReplies(
+                ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
+                resetReply, sizeof(resetReply));
+
+            if (!resetOk) {
+                resetOk = Dll0508Filter_SendWithReplies(
+                    ctx, resetCmd, ARRAYSIZE(resetCmd), 2,
+                    resetReply, sizeof(resetReply));
+            }
+            if (!resetOk && !ctx->StopInit) {
+                /* Pad mode unknown, most likely still absolute: keep the
+                 * decoder so packets are not fed to the stock parser. */
+                /* Decoder needs the v3 protocol it had, not the (possibly
+                 * failed) re-probe classification. Restore before arming,
+                 * and arm before F4. */
+                ctx->Proto = prevProto;
+                InterlockedExchange(&ctx->TransformActive, 1);
+            }
+        }
+#endif
         (void)Dll0508Filter_SendEnumCmd(ctx, 0xF4);
     }
 

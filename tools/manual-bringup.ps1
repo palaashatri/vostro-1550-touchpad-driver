@@ -26,6 +26,7 @@
 #>
 param(
     [switch]$Full,
+    [switch]$ResetBrake,
     [int]$PointerSpeed = -1,
     [int]$PointerAccel = -1,
     [int]$ScrollStep = -1,
@@ -52,6 +53,14 @@ if (-not (Test-Path $mech)) {
 Start-Transcript -Path (Join-Path $PSScriptRoot 'manual-bringup.log') -Force
 Write-Host "MANUAL_BRINGUP_START $(Get-Date -Format o) Full=$([bool]$Full)"
 
+$brakeStatus = 0
+try { $brakeStatus = [int](Get-ItemProperty $mech -Name 'TransformStatus' -ErrorAction Stop).TransformStatus } catch { $brakeStatus = 0 }
+if ($brakeStatus -ne 0 -and -not $ResetBrake) {
+    Write-Host "ABORT: boot-loop brake is set (TransformStatus=$brakeStatus). A previous attempt may have crashed or the transform is still active. Re-run with -ResetBrake if you are sure." -ForegroundColor Red
+    Stop-Transcript | Out-Null
+    exit 2
+}
+
 Write-Host '--- restore point ---'
 $srKey = 'HKLM:\Software\Microsoft\Windows NT\CurrentVersion\SystemRestore'
 $hadFreq = $null -ne (Get-ItemProperty $srKey -Name 'SystemRestorePointCreationFrequency' -ErrorAction SilentlyContinue)
@@ -72,6 +81,9 @@ else { Remove-ItemProperty -Path $srKey -Name 'SystemRestorePointCreationFrequen
 Write-Host '--- registry gates ---'
 foreach ($hn in @('Dll0508HistNext','Dll0508BringupSeq','Dll0508StatusWriteStatus','Dll0508AttemptBoot','Dll0508ProbeE6','Dll0508ProbeE7','Dll0508ProbeEC','Dll0508ProbeClass','Dll0508ProbeResult','Dll0508ProbeE6Valid','Dll0508TransformState','Dll0508SendFailStage','Dll0508SendFailStatus','Dll0508SendFailCmd','Dll0508SendAckBefore','Dll0508SendAckAfter') + (0..15 | ForEach-Object { 'Dll0508Hist{0:D2}' -f $_ })) {
     Remove-ItemProperty -Path $mech -Name $hn -ErrorAction SilentlyContinue
+}
+if ($brakeStatus -ne 0) {
+    Write-Host "BRAKE_RESET: TransformStatus was $brakeStatus; -ResetBrake given, clearing."
 }
 New-ItemProperty -Path $mech -Name 'TransformStatus' -Value 0 -PropertyType DWord -Force | Out-Null
 New-ItemProperty -Path $mech -Name 'EnableTransform' -Value ($(if ($Full) { 1 } else { 0 })) -PropertyType DWord -Force | Out-Null
@@ -142,10 +154,16 @@ Write-Host "DEVICE_PATH=$path"
 $gle = 0
 $ok = [Dll0508Trigger]::Fire($path, [uint32]$ioctl, [ref]$gle)
 Write-Host "IOCTL_OK=$ok WIN32=$gle"
-if (-not $ok) { exit 1 }
+if (-not $ok) {
+    # Nothing consumed the arm: disarm so a later driver reload cannot act on it.
+    New-ItemProperty -Path $mech -Name 'ProbeOnConnect' -Value 0 -PropertyType DWord -Force | Out-Null
+    New-ItemProperty -Path $mech -Name 'EnableTransform' -Value 0 -PropertyType DWord -Force | Out-Null
+    Stop-Transcript | Out-Null
+    exit 1
+}
 
 Write-Host '--- waiting for bring-up outcome (up to 60s) ---'
-$terminal = @('done','transform-active','v3-init-failed','braked-transform-status','f5-failed','status-write-failed')
+$terminal = @('done','transform-active','v3-init-failed','braked-transform-status','f5-failed','status-write-failed','idle-no-arm','wi-superseded','wi-superseded-mid','wi-duplicate-silent','wi-stopped-mid-init')
 $lastStage = ''
 for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Seconds 1
@@ -167,3 +185,5 @@ if ($v) {
     }
 }
 Write-Host 'NEXT=If state=active: test 1-finger move/click, 2-finger scroll (V+H), 1/2/3-finger taps. Live tuning: use TouchpadSettings.exe (writes Parameters + reload IOCTL) or retrigger -Full with -PointerSpeed (5..50 %), -PointerAccel (0..100), -ScrollStep (5..500), -ScrollFlags (bit0 V invert, bit1 H invert), -TapEnabled (0/1), -TapMoveMax (5..200 raw counts), -TapTimeMs (100..600 ms).'
+
+Stop-Transcript | Out-Null

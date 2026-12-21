@@ -237,6 +237,18 @@ static inline int alps_decode_v3(const uint8_t p[6], alps_packet_t *out)
     if ((p[0] & 0x8f) != 0x8f || !alps_bytes_1_to_5_clear(p))
         return 0;
 
+    /* Trackstick first (kernel order): real stick packets can have p0
+     * bit6 set, which would otherwise be misread as a bitmap packet. */
+    if (p[5] == 0x3f) {
+        out->kind = ALPS_PACKET_TRACKSTICK;
+        out->x = out->y = out->z = 0;
+        out->button_left = out->button_middle = out->button_right = 0;
+        out->finger_down = out->gesture = out->multi_touch = 0;
+        out->fingers = 0;
+        out->x_map = out->y_map = 0;
+        return 1;
+    }
+
     if (p[0] & 0x40) {
         out->kind = ALPS_PACKET_BITMAP;
         out->fingers = (p[5] & 0x03) + 1;

@@ -565,7 +565,8 @@ namespace Dell0508FilterSettings
                 {
                     MessageBox.Show(this,
                         "Settings saved.\r\n\r\n" + driverMsg + "\r\n" +
-                        "Double-click speed and button swap apply immediately.",
+                        "Double-click speed is applied to this session now; the external-mouse " +
+                        "button swap is stored but not applied by Windows.",
                         "Touchpad Settings", MessageBoxButtons.OK,
                         liveApplied ? MessageBoxIcon.Information
                                      : MessageBoxIcon.Warning);
@@ -666,7 +667,7 @@ namespace Dell0508FilterSettings
             rbTouchEnable.Checked = true;
             rbBtnEnable.Checked = true;
             chkUsb.Checked = false;
-            ButtonSettingsPanel.LoadDefaults();
+            ButtonSettingsPanel.SetDefaults();
         }
 
         protected override void CollectFromControls()
@@ -682,9 +683,9 @@ namespace Dell0508FilterSettings
                 if (!ok)
                 {
                     MessageBox.Show(this,
-                        "Saved. Device enable/disable via pnputil needs an " +
-                        "elevated (Administrator) run; the setting is stored " +
-                        "and will be honored by the driver.",
+                        "Saved, but the device enable/disable via pnputil " +
+                        "failed (it needs an elevated run). The setting is " +
+                        "stored only; the driver does not read it yet.",
                         "Touchpad Settings", MessageBoxButtons.OK,
                         MessageBoxIcon.Warning);
                 }
@@ -724,8 +725,8 @@ namespace Dell0508FilterSettings
             trDoubleClick.Location = new Point(180, 255);
             trDoubleClick.Width = 300;
             parent.Controls.Add(trDoubleClick);
-            Label lblSlow = new Label(); lblSlow.Text = "Slow"; lblSlow.Location = new Point(140, 260);
-            Label lblFast = new Label(); lblFast.Text = "Fast"; lblFast.Location = new Point(490, 260);
+            Label lblSlow = new Label(); lblSlow.Text = "Fast"; lblSlow.Location = new Point(140, 260);
+            Label lblFast = new Label(); lblFast.Text = "Slow"; lblFast.Location = new Point(490, 260);
             parent.Controls.Add(lblSlow); parent.Controls.Add(lblFast);
 
             chkSwap = new CheckBox();
@@ -902,11 +903,11 @@ namespace Dell0508FilterSettings
             rbNarrow.Checked = Working.ScrollZoneWidth == "Narrow";
             rbNormal.Checked = Working.ScrollZoneWidth == "Normal";
             rbWide.Checked = Working.ScrollZoneWidth == "Wide";
-            trScrollSpeed.Value = Working.ScrollingSpeed;
+            trScrollSpeed.Value = DriverTuning.Clamp(Working.ScrollingSpeed, trScrollSpeed.Minimum, trScrollSpeed.Maximum);
             chkTwoScroll.Checked = Working.TwoFingerScrolling;
-            trTwoSpeed.Value = Working.TwoFingerScrollSpeed;
+            trTwoSpeed.Value = DriverTuning.Clamp(Working.TwoFingerScrollSpeed, trTwoSpeed.Minimum, trTwoSpeed.Maximum);
             chkPinch.Checked = Working.PinchZoom;
-            trZoomRate.Value = Working.ZoomRate;
+            trZoomRate.Value = DriverTuning.Clamp(Working.ZoomRate, trZoomRate.Minimum, trZoomRate.Maximum);
             chkRotation.Checked = Working.Rotation;
             chkNaturalV.Checked = Working.ReverseScrollingVertical;
             chkNaturalH.Checked = Working.ReverseScrollingHorizontal;
@@ -1117,8 +1118,13 @@ namespace Dell0508FilterSettings
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse"))
             {
                 if (k == null) return;
-                object sp = k.GetValue("MouseSpeed");
-                if (sp != null) trPointerSpeed.Value = Convert.ToInt32(sp) + 10;
+                // MouseSensitivity (1..20, default 10) is the pointer speed;
+                // MouseSpeed is the acceleration flag and must not be touched.
+                object sp = k.GetValue("MouseSensitivity");
+                int spv;
+                if (sp != null && int.TryParse(Convert.ToString(sp), out spv))
+                    trPointerSpeed.Value = Math.Max(trPointerSpeed.Minimum,
+                                           Math.Min(trPointerSpeed.Maximum, spv));
                 trDoubleClick.Value = Math.Max(100, Math.Min(1000, Working.DoubleClickSpeed));
                 chkSwap.Checked = Working.SwapExternalMouseButtons;
             }
@@ -1131,17 +1137,21 @@ namespace Dell0508FilterSettings
             chkSwap.Checked = false;
         }
 
+        [DllImport("user32.dll")]
+        private static extern bool SetDoubleClickTime(uint milliseconds);
+
         protected override void CollectFromControls()
         {
             Working.DoubleClickSpeed = trDoubleClick.Value;
             Working.SwapExternalMouseButtons = chkSwap.Checked;
+            try { SetDoubleClickTime((uint)trDoubleClick.Value); } catch (Exception) { }
             try
             {
                 using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Control Panel\Mouse", true))
                 {
                     if (k != null)
                     {
-                        k.SetValue("MouseSpeed", (trPointerSpeed.Value - 10).ToString(),
+                        k.SetValue("MouseSensitivity", trPointerSpeed.Value.ToString(),
                                    RegistryValueKind.String);
                     }
                 }

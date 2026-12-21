@@ -1,6 +1,11 @@
 # Phase 2 design — probe, mode-init, transform (evidence-based)
 
-Status: **design + extracted sequences complete; implementation pending.**
+Status: **Phase 2a/2b-v3 implemented and running (v3 register init + GP
+transform, taps, two-finger scroll). Remaining 2b items (v1/v2 knock, MT/bitmap
+decode, edge scroll, resume re-init, vendor-parity tuning) are tracked in
+GitHub issue #19.** Note: the probe arm is consumed inside the bring-up work
+item, which is started only by the control-device IOCTL (`\\.\Dll0508Bringup`),
+not by `EvtDeviceAdd`/the hook IOCTL as described below.
 v0.1 (observe-only) is validated on hardware; this document is the
 blueprint for making gestures/scrolling work. Every byte sequence below
 was extracted from REA/Ghidra decompilation of `Apfiltr.sys` plus direct
