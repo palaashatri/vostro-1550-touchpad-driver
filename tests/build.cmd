@@ -26,4 +26,9 @@ cl /nologo /W4 /std:c11 /Fe:"%~dp0core_tests.exe" "%~dp0core_tests.c" "%~dp0..\d
 if errorlevel 1 exit /b 22
 "%~dp0core_tests.exe"
 if errorlevel 1 exit /b 23
+
+cl /nologo /W4 /std:c11 /Fe:"%~dp0replay_tests.exe" "%~dp0replay_tests.c" "%~dp0..\driver\shared\alps_core.c"
+if errorlevel 1 exit /b 24
+"%~dp0replay_tests.exe"
+if errorlevel 1 exit /b 25
 echo TESTS_OK
