@@ -41,6 +41,8 @@
 static const uint64_t SEGMENT_START_TICKS[SEGMENTS] = {
     0ULL, 75000000ULL, 225000000ULL, 375000000ULL, 525000000ULL, 675000000ULL
 };
+/* --check needs at least 5 s of the last (palm) segment. */
+#define MIN_LAST_SEGMENT_TICKS 50000000ULL
 
 typedef struct {
     uint32_t moves;
@@ -275,6 +277,9 @@ static int replay_file(const char *path, int legacy, int check)
     run_t run;
     uint64_t records = 0, base = 0;
     uint32_t first_lost = 0, last_lost = 0;
+    uint64_t seg_records[SEGMENTS] = { 0 };
+    uint64_t elapsed = 0;
+    size_t got;
     int have_base = 0, i;
 
     if (!f) { perror(path); return 2; }
@@ -282,7 +287,7 @@ static int replay_file(const char *path, int legacy, int check)
     run.in_segments = 1;
     replay_init(&r, legacy, &run);
 
-    while (fread(rec, 1, sizeof(rec), f) == sizeof(rec)) {
+    while ((got = fread(rec, 1, sizeof(rec), f)) == sizeof(rec)) {
         uint64_t ticks;
         memcpy(&ticks, rec, sizeof(ticks));
         if (!have_base) {
@@ -291,7 +296,9 @@ static int replay_file(const char *path, int legacy, int check)
             first_lost = le32(rec + 9);
         }
         last_lost = le32(rec + 9);
-        run.segment = segment_of(ticks - base);
+        elapsed = ticks - base;
+        run.segment = segment_of(elapsed);
+        seg_records[run.segment]++;
         records++;
         replay_byte(&r, rec[8], ticks);
     }
@@ -317,6 +324,18 @@ static int replay_file(const char *path, int legacy, int check)
         stats_t *s6 = &run.seg[5];
         stats_t *s1 = &run.seg[0];
         stats_t *s2 = &run.seg[1];
+        int covered = 1;
+
+        /* An empty or cut-off capture would pass every bound below, because
+         * nothing in it can produce a wrong event. */
+        for (i = 0; i < SEGMENTS; i++) {
+            if (seg_records[i] == 0) covered = 0;
+        }
+        CHECK(records > 0, "the capture is not empty");
+        CHECK(got == 0, "the capture ends on a complete record");
+        CHECK(covered && elapsed >= SEGMENT_START_TICKS[SEGMENTS - 1] +
+                                    MIN_LAST_SEGMENT_TICKS,
+              "the capture covers all segments, with 5 s or more of the last");
         CHECK(r.col.sync_errors == 0, "no sync errors in the capture");
         CHECK(s6->left_taps + s6->right_taps + s6->middle_taps + s6->middle_presses == 0,
               "segment 6 (palm) has no clicks");

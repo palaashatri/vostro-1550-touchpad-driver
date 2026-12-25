@@ -442,6 +442,22 @@ int main(void)
                                ALPS_EVT_LEFT_DOWN) == 1 &&
                   st.prev_buttons == 1,
                   "B1 physical button change passes through a z=0 glitch");
+
+            /* A physical click made entirely of glitch packets is still a
+             * button use: the lift must not add a tap click (left, right and
+             * middle button). */
+            for (i = 0; i < 3; i++) {
+                alps_packet_t down = make_pos(300, 300, 0, i == 0, i == 1, i == 2);
+                alps_core_state_init(&st);
+                out.count = 0;
+                feed(&st, &cfg, &out, 300, 300, 40, 1, 0, t0);
+                alps_core_process_packet(&st, &cfg, &down, 1, t0 + MS(10),
+                                         collect, &out);
+                feed(&st, &cfg, &out, 300, 300, 0, 1, 0, t0 + MS(20));
+                feed(&st, &cfg, &out, 0, 0, 0, 0, 0, t0 + MS(30));
+                CHECK(count_events(&out, ALPS_CORE_EVT_BUTTON, 0) == 2,
+                      "B1 physical click during a glitch adds no tap click");
+            }
         }
 
         /* ---- B2: cell mode counts deltas, whole cells, remainder kept. ---- */

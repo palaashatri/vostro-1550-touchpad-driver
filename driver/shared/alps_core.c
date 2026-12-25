@@ -484,9 +484,11 @@ static void process_packet_impl(alps_core_state_t *st,
     button_flags = 0;
 
     /* Review B1: z == 0 with x and y set is a glitch, not a lift (real lifts
-     * report x = y = z = 0). Physical buttons were handled above; nothing
-     * else changes, and prev_x/prev_y keep their last real position. */
+     * report x = y = z = 0). Physical buttons were handled above and still
+     * cancel the contact's tap; nothing else changes, and prev_x/prev_y keep
+     * their last real position. */
     if (z == 0 && x != 0 && y != 0) {
+        if (st->touch_active && buttons != 0u) st->touch_button_seen = 1u;
         st->prev_buttons = buttons;
         return;
     }

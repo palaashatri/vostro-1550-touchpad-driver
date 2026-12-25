@@ -6,7 +6,7 @@ may say things that are no longer true.
 
 ## Summary
 - The pointer, tap and scroll logic is in portable C99 (`driver/shared/alps_core.c`)
-  and is tested off the driver, with 89 + 55 + 4 + 5 checks passing (see below).
+  and is tested off the driver, with 95 + 55 + 4 + 8 checks passing (see below).
 - Vendor-style tuning and the three gestures are **off by default**. They run
   only when you turn them on (see "How to turn things on").
 - **Dell's own mouse output has never been recorded**, so nothing is yet
@@ -63,8 +63,9 @@ absent is off.
   signature to match.
 - `EnableThreePress`: 3-finger press as middle click. Needs `VendorParity`.
 - `EnableThreeFlick`: 3-finger flick as scrolling. Needs `VendorParity`.
-- `EnablePinch`: 2-finger pinch. Pinch is currently a no-op because zoom is
-  dropped (above), so this value has no visible effect yet.
+- `EnablePinch`: 2-finger pinch. Needs `VendorParity`. Zoom is not sent yet
+  (above), but pinch motion still marks the touch as moved, so a two-finger
+  tap that spreads or closes is not counted as a right click.
 
 Each gesture is turned on by its own value, so you can test them one at a time.
 
@@ -82,8 +83,8 @@ Each gesture is turned on by its own value, so you can test them one at a time.
 
 ## Replay results (synthetic and recorded)
 - Synthetic self-test (`replay_tests.exe`): **4 checks, 0 failures**.
-- Recorded capture `tests/fixtures/gestures.bin` with `--check`: **5 checks,
-  0 failures**. The objective bounds pass. Per-segment counts are in the
+- Recorded capture `tests/fixtures/gestures.bin` with `--check`: **8 checks,
+  0 failures**. The capture is complete and the objective bounds pass. Per-segment counts are in the
   replay JSON, not here. The bounds are not loosened.
 - Tap segment (22.5 to 37.5 s): it holds 37 one-finger touches, grouped as 10
   single, 9 double and 3 triple taps. The "2-finger" and "3-finger" cues were

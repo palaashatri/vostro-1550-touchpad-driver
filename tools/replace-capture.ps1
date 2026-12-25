@@ -61,17 +61,22 @@ try {
     Copy-Item $NewSys $staged -Force
     Test-Driver $staged
     $old = "$target.old-$(Get-Date -Format yyyyMMdd-HHmmss)"
-    Move-Item $target $old
+    Write-Log "OLD_FILE=$old"
+    # finally, not catch: Ctrl+C skips catch blocks, and the driver file must
+    # never be left missing. .NET calls also work while PowerShell is stopping.
+    $swapped = $false
     try {
+        Move-Item $target $old
         Move-Item $staged $target
         Test-Driver $target
-    } catch {
-        if (Test-Path $target) { Remove-Item $target -Force }
-        Move-Item $old $target
-        Write-Log 'SWAP_REVERTED'
-        throw
+        $swapped = $true
+    } finally {
+        if (-not $swapped -and [IO.File]::Exists($old)) {
+            if ([IO.File]::Exists($target)) { [IO.File]::Delete($target) }
+            [IO.File]::Move($old, $target)
+            [IO.File]::AppendAllText($Log, "$([DateTime]::Now.ToString('s')) SWAP_REVERTED`r`n")
+        }
     }
-    Write-Log "OLD_FILE=$old"
     Write-Log 'RESULT=OK_RESTART_NEEDED'
 } catch {
     Write-Log "RESULT=FAILED $($_.Exception.Message)"

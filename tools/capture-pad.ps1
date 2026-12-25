@@ -61,10 +61,14 @@ $drainRet = [uint32]0
 
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $total = 0L
-# Each record's pad bytes 9..12 hold the cumulative count of bytes the
-# driver lost (little-endian uint32). Track the first and latest values.
-$firstLost = $null
-$lastLost = [uint32]0
+# Pad bytes 9..12 of each record hold the driver's cumulative lost-byte count
+# (little-endian uint32). The baseline comes from the drain, so bytes lost
+# before the first saved read are counted too. An empty drain gives none.
+$baseLost = $null
+if ($drainRet -ge $entrySize) {
+    $baseLost = [uint32]([Runtime.InteropServices.Marshal]::ReadInt32($buf, [int]$drainRet - $entrySize + 9) -band 0xFFFFFFFFL)
+}
+$lastLost = if ($null -ne $baseLost) { $baseLost } else { [uint32]0 }
 try {
     Write-Host "Recording from $path for up to ${DurationSeconds}s -> $Output (Ctrl-C to stop)"
     while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds) {
@@ -79,9 +83,6 @@ try {
             $fs.Write($bytes, 0, $bytes.Length)
             $total += $n
             $lastLost = [BitConverter]::ToUInt32($bytes, ($n - 1) * $entrySize + 9)
-            if ($null -eq $firstLost) {
-                $firstLost = [BitConverter]::ToUInt32($bytes, 9)
-            }
         } else {
             Start-Sleep -Milliseconds 20
         }
@@ -93,9 +94,13 @@ try {
     [void][Dll0508Capture]::CloseHandle($h)
 }
 
-$lostBytes = 0L
-if ($null -ne $firstLost) { $lostBytes = [int64]$lastLost - [int64]$firstLost }
-if ($lostBytes -gt 0) {
+# Without a baseline only a counter still at 0 proves that nothing was lost.
+$lostBytes = $null
+if ($null -ne $baseLost) { $lostBytes = [int64]$lastLost - [int64]$baseLost }
+elseif ($total -gt 0 -and $lastLost -eq 0) { $lostBytes = 0L }
+if ($null -eq $lostBytes) {
+    Write-Host 'WARNING: lost bytes unknown (no reading before the recording started); do not assume it is complete.'
+} elseif ($lostBytes -gt 0) {
     Write-Host "WARNING: driver reports $lostBytes bytes lost during this recording; do not use it as complete."
 } else {
     Write-Host "Lost bytes during recording: $lostBytes"
