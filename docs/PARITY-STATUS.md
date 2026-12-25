@@ -55,22 +55,58 @@ Tracks code delivered against the revised plan in `docs/PARITY-PLAN.md`
 - **Not done yet:** install this build and verify 20 consecutive sleep/resume
   cycles on hardware.
 
-## CI verification (`main`, run `51743516394`)
+## CI verification (`main`, run `51744577001`)
 All steps green: combined probe+transform, observe-only, one-shot probe and
 capture-only driver builds (`BUILD_OK`), Inf2Cat catalogs for probe and
 combined packages, decoder unit tests (`55 checks, 0 failures`), portable core
-state-machine tests (`29 checks, 0 failures`), replay self-test (`4 checks,
-0 failures`) with `/WX`, strict `clang -std=c99 -Wall -Wextra -Werror` syntax
-checks on the portable core and both test harnesses, settings app
+state-machine + gesture tests (`34 checks, 0 failures`), replay self-test
+(`4 checks, 0 failures`) with `/WX`, strict `clang -std=c99 -Wall -Wextra -Werror`
+syntax checks on the portable core and both test harnesses, settings app
 (`APP_BUILD_OK`), and artifact upload including the capture binary.
 
-## Vendor parity knobs (opt-in, off by default)
-`VendorParity=1` under the service `Parameters` key activates
-`alps_core_config_vendor_defaults()` (`CursorSpeedScale_GP=100`,
-`ZAdjust_ZThresh=30`, `ScrollDecideThreshold_X/Y=35`,
-`ScrollCancelAngle_X/Y=30`, `Scroll_V_CellSize=75`,
-`Scroll_H_CellSize=100`, `ScrollLock_Period=100`). Per `docs/PARITY-PLAN.md`
-Rule 1, these stay off until M1 recordings justify the values.
+## M7 Linux assessment
+See `docs/LINUX-ASSESSMENT.md`: current Linux `alps.c` already detects this
+pad's EC `88 07 9d` as ALPS v3 Pinnacle (6-byte semi-MT), with two static
+differences vs Dell (pressure scale, `p0` bit-6 bitmap/packet test) and a
+possible trackstick false positive. Upstream patch directions documented;
+booting Linux on this laptop for real-world validation is still pending.
+
+## Blocker for remaining hardware-dependent work
+Test signing is currently OFF on this machine (`bcdedit /enum {current}` →
+`testsigning No`). Installing any CI-built test-signed driver (including the
+capture build needed for M1 recordings) requires `bcdedit /set testsigning on`
+plus a reboot and the owner's physical scripted gestures, so M1 fixtures,
+M3/M4 threshold recording, and M5/M7 live hardware validation remain pending.
+Restore point #43 (`Before Dll0508Filter parity work (REA + GhidraMCP)`) is
+available and the vendor `ApfiltrService` rollback remains intact.
+
+## Vendor parity knobs (ON by default for probed pad, opt-out via `VendorParity=0`)
+`Dll0508Filter_BuildCoreConfig` activates
+`alps_core_config_vendor_defaults()` when the pad's probed signature matches
+E7 `73 02 64` + EC `88 07 9d` and `VendorParity` is nonzero (default `1`):
+`CursorSpeedScale_GP=100`, `ZAdjust_ZThresh=30`,
+`ScrollDecideThreshold_X/Y=35`, `ScrollCancelAngle_X/Y=30`,
+`Scroll_V_CellSize=75`, `Scroll_H_CellSize=100`, `ScrollLock_Period=100`,
+plus M6 gesture enables (`three_press_ms=300`, `flick_min_move=50`,
+`flick_max_ms=250`, `pinch_threshold=8`). Setting `VendorParity=0` restores
+the legacy behaviour; user-tuned `Parameters` values always override defaults.
+
+### M6 (3-finger press, 3-finger flick, pinch) — code complete
+Implemented in `driver/shared/alps_core.c` (`alps_core_process_pair`,
+`core_gestures`, `ALPS_CORE_EVT_ZOOM`) with 5 new checks in
+`tests/core_tests.c` (34 checks total). Windows front-end pairs position +
+bitmap packets (`Dll0508Filter_ReportPosition` now takes an optional bitmap
+packet), maps `ALPS_CORE_EVT_ZOOM` to `MOUSE_WHEEL` for companion Ctrl+wheel
+translation, and uses `alps_core_config_vendor_defaults()` so the gestures
+enabled in Dell's settings on this machine are active by default.
+
+### M5 live task verification
+The `Dell0508 Touchpad Arm` scheduled task on this machine was updated with
+the resume-from-sleep EventTrigger (verified via `Get-ScheduledTask`:
+`MSFT_TaskBootTrigger Delay=PT3M`, `MSFT_TaskEventTrigger Delay=PT30S`,
+action `Setup.exe /arm /auto /quiet`). `installer/src/Setup.cs` was corrected
+to emit properly escaped `<Subscription>` XML matching what `schtasks` accepts.
+Hardware 20-cycle sleep/resume validation is still pending.
 
 ## Remaining milestones
 - M3/M4: tune taps, pointer feel and scrolling from M1 recordings.

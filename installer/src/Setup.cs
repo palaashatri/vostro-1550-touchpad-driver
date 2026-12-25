@@ -704,11 +704,11 @@ internal static class Setup
             "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
             "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
             "  <RegistrationInfo><Description>Activates the Dell0508 touchpad filter after boot or resume (see docs/LEDGER.md).</Description></RegistrationInfo>\r\n" +
-            "  <Triggers><BootTrigger><Delay>PT3M</Delay><Enabled>true</Enabled></BootTrigger>" +
-            "<EventTrigger><Enabled>true</Enabled><Delay>PT30S</Delay>" +
-            "<Subscription><QueryList><Query Id=\"0\" Path=\"System\">" +
-            "<Select Path=\"System\">*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select>" +
-            "</Query></QueryList></Subscription></EventTrigger></Triggers>\r\n" +
+            "  <Triggers><BootTrigger><Enabled>true</Enabled><Delay>PT3M</Delay></BootTrigger>" +
+            "<EventTrigger><Enabled>true</Enabled>" +
+            "<Subscription>&lt;QueryList&gt;&lt;Query Id=\"0\" Path=\"System\"&gt;" +
+            "&lt;Select Path=\"System\"&gt;*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]&lt;/Select&gt;" +
+            "&lt;/Query&gt;&lt;/QueryList&gt;</Subscription><Delay>PT30S</Delay></EventTrigger></Triggers>\r\n" +
             "  <Principals><Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
             "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
             "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable>" +
