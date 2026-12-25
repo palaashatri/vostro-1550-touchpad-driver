@@ -60,6 +60,7 @@ typedef struct {
     uint32_t tap_move_max;          /* raw counts, default 30 */
     uint32_t tap_time_ms;           /* default 250 */
     uint32_t tap_lockout_ms;        /* default 60 */
+    uint32_t max_tap_fingers;       /* 3 legacy; 2 in vendor mode (3Press owns middle) */
 
     /* Optional vendor-aligned parity knobs (0 = legacy behaviour).
      * Defaults below are the live DLL0508 registry values from oem4.inf. */
@@ -77,6 +78,7 @@ typedef struct {
     uint32_t enable_three_flick;    /* 3-finger fast swipe -> wheel burst */
     uint32_t enable_pinch;          /* 2-finger spread/pinch -> zoom steps */
     uint32_t three_press_ms;        /* vendor MT_3Press_thresh_pcount ~= 300 ms */
+    uint32_t three_press_max_ms;    /* upper bound; longer = palm, not 3Press */
     uint32_t flick_min_move;        /* raw counts to arm a 3-finger flick */
     uint32_t flick_max_ms;          /* max contact duration for a flick */
     uint32_t pinch_threshold;       /* bitmap units per zoom step */
@@ -118,6 +120,10 @@ typedef struct {
 
     /* M6 gesture state. */
     uint32_t three_press_down;
+    uint32_t three_press_fired; /* at most one 3Press per continuous contact */
+    uint32_t palm_active;       /* sustained wide contact suppresses M6/taps */
+    uint64_t wide_start_ticks;  /* when current wide contact began */
+    uint64_t three_press_lockout_ticks;
     uint32_t gesture_active;
     uint32_t gesture_fingers;
     int32_t gesture_start_x;

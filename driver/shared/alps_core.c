@@ -24,6 +24,7 @@ void alps_core_config_init(alps_core_config_t *cfg)
     cfg->tap_move_max = 30;
     cfg->tap_time_ms = 250;
     cfg->tap_lockout_ms = 60;
+    cfg->max_tap_fingers = 3;
 
     /* Vendor parity knobs default off; set them to the live DLL0508 values
      * when enabling vendor-aligned behaviour. */
@@ -49,13 +50,16 @@ void alps_core_config_vendor_defaults(alps_core_config_t *cfg)
     cfg->scroll_lock_ms = 100;        /* ScrollLock_Period */
 
     /* M6: gestures enabled in Dell's settings on this machine. */
+    cfg->max_tap_fingers = 2; /* Dell uses explicit 3Press, not 3-finger tap */
+    cfg->tap_move_max = 120;  /* Allowed_fingerMovement_forTap (0x78) */
     cfg->enable_three_press = 1;
     cfg->enable_three_flick = 1;
     cfg->enable_pinch = 1;
     cfg->three_press_ms = 300;        /* MT_3Press_thresh_pcount=30 @ ~100 Hz */
+    cfg->three_press_max_ms = 1500;   /* reject long palm holds */
     cfg->flick_min_move = 50;         /* raw counts */
     cfg->flick_max_ms = 250;          /* MT_3Flick_* timing window */
-    cfg->pinch_threshold = 8;         /* bitmap grid units per zoom step */
+    cfg->pinch_threshold = 4;         /* bitmap grid units per zoom step */
 }
 
 void alps_core_state_init(alps_core_state_t *st)
@@ -90,6 +94,10 @@ void alps_core_state_init(alps_core_state_t *st)
     st->scroll_lock_until = 0;
     st->wheel_events = 0;
     st->three_press_down = 0;
+    st->three_press_fired = 0;
+    st->palm_active = 0;
+    st->wide_start_ticks = 0;
+    st->three_press_lockout_ticks = 0;
     st->gesture_active = 0;
     st->gesture_fingers = 0;
     st->gesture_start_x = 0;
@@ -114,6 +122,10 @@ void alps_core_reset_transient(alps_core_state_t *st)
     st->scroll_axis = 0;
     st->scroll_lock_until = 0;
     st->three_press_down = 0;
+    st->three_press_fired = 0;
+    st->palm_active = 0;
+    st->wide_start_ticks = 0;
+    st->three_press_lockout_ticks = 0;
     st->gesture_active = 0;
     st->pinch_last_dist = 0;
     st->pinch_accum = 0;
@@ -243,28 +255,51 @@ static void emit_zoom(alps_core_emit_fn emit, void *user, int32_t steps)
 
 /* M6 gesture recognition: 3-finger press, 3-finger flick, semi-MT pinch.
  * Returns 1 when the packet was consumed by a gesture (suppress normal
- * pointer/tap/scroll decisions), 0 otherwise. */
+ * pointer/tap/scroll decisions), 0 otherwise.
+ * Palm rejection: a wide electrode-map span (>= 9 grid units) during the
+ * current contact marks palm_active and suppresses all M6 gestures until lift. */
 static uint32_t core_gestures(alps_core_state_t *st,
                               const alps_core_config_t *cfg,
-                              int32_t x, int32_t y, uint32_t contact,
+                              int32_t x, int32_t y, int32_t z, uint32_t contact,
                               uint32_t fingers, uint32_t x_map, uint32_t y_map,
                               uint64_t now_ticks,
                               alps_core_emit_fn emit, void *user)
 {
-    uint32_t press_ms, flick_ms, move_max;
+    uint32_t press_ms, press_max_ms, flick_ms, move_max;
     uint32_t sx, sy, span;
 
-    /* Pinch uses the 15-bit X / 11-bit Y electrode maps from bitmap packets. */
-    if (cfg->enable_pinch && contact && fingers >= 2u && (x_map || y_map)) {
+    if (z == 0) {
+        st->palm_active = 0u;
+        st->wide_start_ticks = 0ULL;
+    }
+    if (x_map || y_map) {
         span = map_span(x_map);
-        if (map_span(y_map) > (int32_t)span) span = (uint32_t)map_span(y_map);
+        if ((uint32_t)map_span(y_map) > span) span = (uint32_t)map_span(y_map);
+        /* A wide contact becomes a palm only if sustained > 1.2 s; short
+         * wide contacts can be legitimate 3-finger gestures or a pinch. */
+        if (span >= 9u && fingers >= 3u) {
+            if (st->wide_start_ticks == 0ULL) st->wide_start_ticks = now_ticks;
+            else if (now_ticks - st->wide_start_ticks >= 1200u * TICKS_PER_MS)
+                st->palm_active = 1u;
+        } else if (span < 9u) {
+            st->wide_start_ticks = 0ULL;
+        }
+    }
+
+    /* Pinch: compact multi-finger contact (no palm). Firmware finger-count
+     * bits often saturate at 4 on this pad, so rely on the electrode span
+     * rather than requiring fingers == 2. */
+    if (cfg->enable_pinch && !st->palm_active && contact &&
+        fingers >= 2u && (x_map || y_map)) {
+        span = map_span(x_map);
+        if ((uint32_t)map_span(y_map) > span) span = (uint32_t)map_span(y_map);
         if (st->pinch_last_dist == 0) {
             st->pinch_last_dist = (int32_t)span;
             st->pinch_accum = 0;
             st->gesture_active = 1u;
         } else {
             int32_t delta = (int32_t)span - st->pinch_last_dist;
-            int32_t thr = (int32_t)(cfg->pinch_threshold ? cfg->pinch_threshold : 8u);
+            int32_t thr = (int32_t)(cfg->pinch_threshold ? cfg->pinch_threshold : 4u);
             st->pinch_last_dist = (int32_t)span;
             st->pinch_accum += delta;
             if (st->pinch_accum >= thr || st->pinch_accum <= -thr) {
@@ -277,19 +312,37 @@ static uint32_t core_gestures(alps_core_state_t *st,
         st->touch_moved = 1u;
         return 1u;
     }
-    if (st->pinch_last_dist != 0 && (!contact || fingers < 2u)) {
+    if (st->pinch_last_dist != 0 && (!contact || fingers != 2u)) {
         st->pinch_last_dist = 0;
         st->pinch_accum = 0;
         if (st->gesture_active) st->gesture_active = 0u;
     }
 
     press_ms = (cfg->three_press_ms ? cfg->three_press_ms : 300u) * TICKS_PER_MS;
+    press_max_ms = (cfg->three_press_max_ms ? cfg->three_press_max_ms : 1500u) * TICKS_PER_MS;
     flick_ms = (cfg->flick_max_ms ? cfg->flick_max_ms : 250u) * TICKS_PER_MS;
     move_max = cfg->tap_move_max ? cfg->tap_move_max : 30u;
 
-    if (contact && fingers >= 3u &&
-        (cfg->enable_three_press || cfg->enable_three_flick)) {
-        if (!st->gesture_active || st->gesture_fingers < 3u) {
+    if (contact && st->gesture_active && st->gesture_fingers >= 3u && fingers != 3u) {
+        if (st->three_press_down) {
+            alps_core_event_t ev;
+            ev.kind = ALPS_CORE_EVT_BUTTON;
+            ev.button_flags = ALPS_EVT_MIDDLE_UP;
+            ev.dx = ev.dy = ev.data = 0;
+            emit(user, &ev);
+            st->three_press_down = 0u;
+            st->three_press_lockout_ticks = now_ticks + 400u * TICKS_PER_MS;
+        }
+        st->gesture_active = 0u;
+        st->gesture_fingers = 0;
+        st->three_press_fired = 1u;
+    }
+
+    if (contact && fingers == 3u &&
+        (cfg->enable_three_press || cfg->enable_three_flick) &&
+        !st->palm_active) {
+        if (!st->gesture_active) {
+            if (st->three_press_fired) return 1u; /* after press: never scroll */
             st->gesture_active = 1u;
             st->gesture_fingers = fingers;
             st->gesture_start_x = x;
@@ -300,7 +353,10 @@ static uint32_t core_gestures(alps_core_state_t *st,
         sx = abs_i32(x - st->gesture_start_x);
         sy = abs_i32(y - st->gesture_start_y);
         if (cfg->enable_three_press && !st->three_press_down &&
+            !st->three_press_fired &&
             now_ticks - st->gesture_start_ticks >= press_ms &&
+            now_ticks - st->gesture_start_ticks <= press_max_ms &&
+            now_ticks >= st->three_press_lockout_ticks &&
             sx <= move_max * 2u && sy <= move_max * 2u) {
             alps_core_event_t ev;
             ev.kind = ALPS_CORE_EVT_BUTTON;
@@ -308,11 +364,12 @@ static uint32_t core_gestures(alps_core_state_t *st,
             ev.dx = ev.dy = ev.data = 0;
             emit(user, &ev);
             st->three_press_down = 1u;
+            st->three_press_fired = 1u;
             return 1u;
         }
-        /* Suppress 3-finger scroll while a flick is forming, but let a
+        /* Suppress 3-finger scroll while a press or flick is forming; let a
          * short stationary 3-finger contact reach the normal tap path. */
-        return (sx > move_max || sy > move_max) ? 1u : 0u;
+        return (sx > move_max || sy > move_max || st->three_press_down) ? 1u : 0u;
     }
 
     if (st->gesture_active && st->gesture_fingers >= 3u && !contact) {
@@ -324,8 +381,9 @@ static uint32_t core_gestures(alps_core_state_t *st,
             ev.dx = ev.dy = ev.data = 0;
             emit(user, &ev);
             st->three_press_down = 0u;
+            st->three_press_lockout_ticks = now_ticks + 400u * TICKS_PER_MS;
             suppress_tap = 1u;
-        } else if (cfg->enable_three_flick &&
+        } else if (!st->palm_active && cfg->enable_three_flick &&
                    now_ticks - st->gesture_start_ticks <= flick_ms) {
             int32_t dx = x - st->gesture_start_x;
             int32_t dy = y - st->gesture_start_y;
@@ -349,6 +407,7 @@ static uint32_t core_gestures(alps_core_state_t *st,
         }
         st->gesture_active = 0u;
         st->gesture_fingers = 0;
+        st->three_press_fired = 0u;
         if (suppress_tap) st->touch_moved = 1u;
     }
     return 0u;
@@ -366,6 +425,7 @@ static void process_packet_impl(alps_core_state_t *st,
     uint8_t buttons, changed;
     uint16_t button_flags = 0;
     uint32_t effective_fingers, contact, tap_pending = 0, tap_fingers = 0;
+    uint32_t palm_before_lift;
     uint64_t tap_time_ticks, tap_lockout_ticks;
     int32_t x, y, z;
 
@@ -391,7 +451,8 @@ static void process_packet_impl(alps_core_state_t *st,
     contact = (z != 0 &&
                (cfg->min_contact_z == 0u || (uint32_t)z >= cfg->min_contact_z))
               ? 1u : 0u;
-    if (core_gestures(st, cfg, x, y, contact, fingers, x_map, y_map,
+    palm_before_lift = st->palm_active;
+    if (core_gestures(st, cfg, x, y, z, contact, fingers, x_map, y_map,
                       now_ticks, emit, user)) {
         goto done;
     }
@@ -426,6 +487,8 @@ static void process_packet_impl(alps_core_state_t *st,
         if (now_ticks - st->touch_start_ticks > tap_time_ticks)
             st->touch_expired = 1u;
         if (cfg->tap_enabled && !st->touch_tap_blocked &&
+            !st->palm_active && !palm_before_lift &&
+            st->touch_max_fingers <= (cfg->max_tap_fingers ? cfg->max_tap_fingers : 3u) &&
             !st->touch_moved && !st->touch_expired &&
             !st->touch_button_seen && buttons == 0u) {
             tap_pending = 1u;

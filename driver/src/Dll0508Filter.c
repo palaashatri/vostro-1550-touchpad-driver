@@ -1505,8 +1505,9 @@ Dll0508Filter_BuildCoreConfig(
             ? (UINT32)Ctx->ScrollStep : cfg->scroll_step;
         cfg->scroll_flags = (UINT32)Ctx->ScrollFlags;
         cfg->tap_enabled = (Ctx->TapEnabled != 0) ? 1u : 0u;
-        cfg->tap_move_max = (Ctx->TapMoveMax > 0)
-            ? (UINT32)Ctx->TapMoveMax : cfg->tap_move_max;
+        /* Recording-driven tuning (tests/fixtures/gestures.bin): vendor
+         * Allowed_fingerMovement_forTap (120) reduces tap/wrong-click errors
+         * vs the legacy 30-count TapMoveMax; keep the vendor value here. */
         cfg->tap_time_ms = (Ctx->TapTimeMs > 0)
             ? (UINT32)Ctx->TapTimeMs : cfg->tap_time_ms;
     }

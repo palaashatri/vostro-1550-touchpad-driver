@@ -1,0 +1,15 @@
+﻿{
+    "output":  "C:\\Users\\dellwithit\\Documents\\Default Project\\dell-touchpad-driver\\tests\\fixtures\\gestures.bin",
+    "records":  39864,
+    "duration_s":  90.03,
+    "cues":  [
+                 "SEGMENT 1/6 (0-15s): Slow single-finger moves across the pad; lift and re-touch a few times",
+                 "SEGMENT 2/6 (15-30s): Fast single-finger swipes + 10 quick lift/re-touches",
+                 "SEGMENT 3/6 (30-45s): 10x 1-finger taps, 10x 2-finger taps, 10x 3-finger taps",
+                 "SEGMENT 4/6 (45-60s): 10x SHORT 2-finger swipes (no clicks), then vertical \u0026 horizontal scrolling",
+                 "SEGMENT 5/6 (60-75s): 3-finger flick up/down, 3-finger press-and-hold, 2-finger pinch open/close",
+                 "SEGMENT 6/6 (75-90s): Rest palm on pad ~5s, then type briefly on the keyboard"
+             ],
+    "record_format":  "uint64 ticks (100ns), uint8 byte, 7 pad bytes",
+    "note":  "Live M1 gesture capture; no keystrokes logged."
+}

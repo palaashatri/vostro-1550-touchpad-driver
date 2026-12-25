@@ -18,16 +18,20 @@
 #include "../driver/shared/alps_core.h"
 
 typedef struct {
-    uint32_t moves, buttons, wheels, hwheels;
+    uint32_t moves, buttons, wheels, hwheels, zooms;
     int32_t wheel_sum, hwheel_sum;
     int32_t dx_sum, dy_sum;
     uint32_t clicks;
+    uint32_t middle_clicks;
     uint32_t last_button_flags;
 } stats_t;
 
-static void count_event(void *user, const alps_core_event_t *ev)
+static uint64_t replay_base_ticks = 0;
+static uint32_t replay_segment = 0;
+static stats_t seg_stats[6];
+
+static void accumulate(stats_t *s, const alps_core_event_t *ev)
 {
-    stats_t *s = (stats_t *)user;
     switch (ev->kind) {
     case ALPS_CORE_EVT_MOVE:
         s->moves++;
@@ -38,6 +42,8 @@ static void count_event(void *user, const alps_core_event_t *ev)
         s->buttons++;
         if ((ev->button_flags & (ALPS_EVT_LEFT_DOWN | ALPS_EVT_LEFT_UP)) ==
             (ALPS_EVT_LEFT_DOWN | ALPS_EVT_LEFT_UP)) s->clicks++;
+        if ((ev->button_flags & (ALPS_EVT_MIDDLE_DOWN | ALPS_EVT_MIDDLE_UP)) ==
+            (ALPS_EVT_MIDDLE_DOWN | ALPS_EVT_MIDDLE_UP)) s->middle_clicks++;
         break;
     case ALPS_CORE_EVT_WHEEL:
         s->wheels++;
@@ -48,9 +54,18 @@ static void count_event(void *user, const alps_core_event_t *ev)
         s->hwheel_sum += ev->data;
         break;
     case ALPS_CORE_EVT_ZOOM:
+        s->zooms += (ev->data > 0) ? (uint32_t)ev->data : 1u;
         break;
     }
     s->last_button_flags = ev->button_flags;
+}
+
+static void count_event(void *user, const alps_core_event_t *ev)
+{
+    stats_t *s = (stats_t *)user;
+    accumulate(s, ev);
+    if (replay_base_ticks != 0 && replay_segment < 6)
+        accumulate(&seg_stats[replay_segment], ev);
 }
 
 /* Simple 6-byte collector equivalent to vendor FUN_00023788 sync rules. */
@@ -163,9 +178,13 @@ static int replay_file(const char *path)
     uint32_t pending = 0, sticky_fingers = 0;
     uint64_t records = 0;
     uint64_t last_ticks = 0;
+    int i;
 
     if (!f) { perror(path); return 2; }
-    alps_core_config_init(&cfg);
+    memset(seg_stats, 0, sizeof(seg_stats));
+    replay_base_ticks = 0;
+    replay_segment = 0;
+    alps_core_config_vendor_defaults(&cfg); /* matches live VendorParity=1 */
     alps_core_state_init(&st);
     memset(&col, 0, sizeof(col));
     memset(&stats, 0, sizeof(stats));
@@ -173,6 +192,9 @@ static int replay_file(const char *path)
     while (fread(rec, 1, sizeof(rec), f) == sizeof(rec)) {
         uint64_t ticks;
         memcpy(&ticks, rec, sizeof(ticks));
+        if (replay_base_ticks == 0) replay_base_ticks = ticks;
+        replay_segment = (uint32_t)((ticks - replay_base_ticks) / 150000000ULL);
+        if (replay_segment > 5) replay_segment = 5;
         records++;
         if (collect_byte(&col, rec[8], &pkt, ALPS_DECODE_VENDOR_V3)) {
             if (pkt.kind == ALPS_PACKET_BITMAP) {
@@ -203,10 +225,19 @@ static int replay_file(const char *path)
     fclose(f);
     printf("{\"file\":\"%s\",\"records\":%llu,\"moves\":%u,\"clicks\":%u,"
            "\"wheels\":%u,\"wheel_sum\":%d,\"hwheels\":%u,\"hwheel_sum\":%d,"
-           "\"dx_sum\":%d,\"dy_sum\":%d}\n",
+           "\"zooms\":%u,\"dx_sum\":%d,\"dy_sum\":%d,\"segments\":[",
            path, (unsigned long long)records, stats.moves, stats.clicks,
            stats.wheels, stats.wheel_sum, stats.hwheels, stats.hwheel_sum,
-           stats.dx_sum, stats.dy_sum);
+           stats.zooms, stats.dx_sum, stats.dy_sum);
+    for (i = 0; i < 6; i++) {
+        stats_t *g = &seg_stats[i];
+        printf("%s{\"s\":%d,\"moves\":%u,\"clicks\":%u,\"middle\":%u,"
+               "\"wheels\":%u,\"wheel_sum\":%d,\"hwheels\":%u,\"hwheel_sum\":%d,"
+               "\"zooms\":%u}", i ? "," : "", i + 1, g->moves, g->clicks,
+               g->middle_clicks, g->wheels, g->wheel_sum,
+               g->hwheels, g->hwheel_sum, g->zooms);
+    }
+    printf("]}\n");
     return 0;
 }
 

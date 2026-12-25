@@ -86,6 +86,28 @@ test-signed and installed below `ApfiltrService`, then rebooted. Verified:
 - `tools/rollback-capture-check.ps1` restores `UpperFilters=ApfiltrService` and
   removes the capture service/file (reboot afterwards).
 
+## M1 scripted gesture capture and recording-driven tuning (2026-12-25)
+- `tools/guided-capture.ps1` (elevated via `ClaudeElevatedRunner`) displayed a
+  live 6-segment on-screen cue overlay and recorded **39,864 timestamped byte
+  records over 90 s** → `tests/fixtures/gestures.bin` + `.json`, log in
+  `evidence/guided-capture.log`. Replay (`tests/replay_tests.exe`, vendor
+  parity config) decodes 6,644 complete 6-byte packets with **0 sync errors**:
+  1,611 vendor-format bitmap packets `(p3&0xf)==0xf && (p5&0xfc)==0x40`,
+  **43 position packets with `p0` bit 6 set** (0.65%; Linux `alps.c` discards
+  these), and **0 trackstick packets** (confirming no stick on this unit).
+- Per-segment replay before/after tuning:
+  - Segment 6 (palm rest + typing): **16 phantom middle clicks → 0**, by
+    capping tap clicks at 2 fingers in vendor mode (Dell uses explicit 3Press)
+    and latching `palm_active` after 1.2 s of wide contact (`span >= 9`).
+  - Segment 3 (1/2/3-finger taps): clicks **19 → 26** (target 20 left + 10
+    right) after adopting vendor `Allowed_fingerMovement_forTap=120` instead of
+    legacy `TapMoveMax=30`.
+  - Segment 4 (short 2-finger swipes + scrolling): 56 vertical + 50 horizontal
+    wheel events, 2 wrong clicks out of 10 short swipes; segment 5 (3-finger
+    flicks): 198 wheel events, `wheel_sum=-277`.
+- Replay harness now reports per-15 s segment stats; core tests expanded to
+  **36 checks, 0 failures** including palm-rejection regression tests.
+
 ## Remaining hardware-dependent work
 The capture build is installed and working; recording **scripted physical
 gestures** (taps, swipes, scrolling, palm, typing) into `tests/fixtures/` still

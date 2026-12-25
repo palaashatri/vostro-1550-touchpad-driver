@@ -1,0 +1,8 @@
+﻿GUIDED_CAPTURE_START 2026-12-25T14:04:41.2976472+05:30 -> C:\Users\dellwithit\Documents\Default Project\dell-touchpad-driver\tests\fixtures\gestures.bin
+SEG 1 @ 0.0s: SEGMENT 1/6 (0-15s): Slow single-finger moves across the pad; lift and re-touch a few times
+SEG 2 @ 7.5s: SEGMENT 2/6 (15-30s): Fast single-finger swipes + 10 quick lift/re-touches
+SEG 3 @ 22.5s: SEGMENT 3/6 (30-45s): 10x 1-finger taps, 10x 2-finger taps, 10x 3-finger taps
+SEG 4 @ 37.5s: SEGMENT 4/6 (45-60s): 10x SHORT 2-finger swipes (no clicks), then vertical & horizontal scrolling
+SEG 5 @ 52.5s: SEGMENT 5/6 (60-75s): 3-finger flick up/down, 3-finger press-and-hold, 2-finger pinch open/close
+SEG 6 @ 67.5s: SEGMENT 6/6 (75-90s): Rest palm on pad ~5s, then type briefly on the keyboard
+SAVED 39864 records in 90.0s

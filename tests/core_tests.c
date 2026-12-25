@@ -280,6 +280,28 @@ int main(void)
     CHECK(has_event(&out, ALPS_CORE_EVT_ZOOM, 0, 1),
           "pinch spread emits a positive zoom step");
 
+    /* Recording-driven palm rejection (tests/fixtures/gestures.bin):
+     * 3-finger/4-finger wide palm contact and lift must not emit middle click. */
+    alps_core_state_init(&st);
+    out.count = 0;
+    pkt = make_pos(600, 600, 40, 0, 0, 0);
+    alps_core_process_packet(&st, &cfg, &pkt, 3, t0, collect, &out);
+    {
+        alps_packet_t bm;
+        memset(&bm, 0, sizeof(bm));
+        bm.kind = ALPS_PACKET_BITMAP;
+        bm.x_map = 0x3FFF; /* wide 14-grid contact (palm) */
+        alps_core_process_pair(&st, &cfg, &pkt, 4, &bm, t0 + 10000ULL,
+                               collect, &out);
+    }
+    pkt = make_pos(600, 600, 0, 0, 0, 0);
+    alps_core_process_packet(&st, &cfg, &pkt, 0, t0 + 20000ULL, collect, &out);
+    CHECK(!has_event(&out, ALPS_CORE_EVT_BUTTON,
+                     ALPS_EVT_MIDDLE_DOWN | ALPS_EVT_MIDDLE_UP, 0),
+          "palm contact does not emit phantom middle click");
+    CHECK(!has_event(&out, ALPS_CORE_EVT_BUTTON, ALPS_EVT_MIDDLE_DOWN, 0),
+          "palm contact does not emit 3Press down");
+
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
