@@ -74,7 +74,7 @@ From `HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\DLL0508\4&2FABCE83&0\Device Parame
 |---|---|---|
 | `XResolution` | 1056 (0x420) | Reported by vendor driver configuration |
 | `YResolution` | 800 (0x320) | Reported by vendor driver configuration |
-| `PinnacleAG_PacketSize` | 9 | Vendor driver expects 9-byte packets in PinnacleAG mode |
+| `PinnacleAG_PacketSize` | 9 | Family default; this pad's signature uses 6-byte framing regardless (`docs/REA-VENDOR-RE.md` §3.2) |
 | `FirmwareIdentified` | 1 | Vendor driver identified firmware at install/init |
 | `SelectDevice` | 63 | Vendor device selection mask |
 | `SupportDevices` | 4194303 (0x3FFFFF) | Vendor capability mask |
@@ -100,11 +100,18 @@ strings:
   send PS/2 commands to the touchpad.
 - `IOCTL_DisableTouchPad stops/resumes XY-data`.
 
+## Protocol identification (hardware probe, 2026-12-20)
+
+| Probe | Reply | Meaning |
+|---|---|---|
+| E7 | `73 02 64` | Model signature |
+| EC | `88 07 9d` | ALPS v3 "Pinnacle" |
+
+This comes from probing the pad, not from its ACPI ID. Another laptop with
+`DLL0508` could answer differently, so the driver must keep probing.
+
 ## What is NOT established by this document
 
-- The exact ALPS protocol version of this unit (v1/v2/v3/…) — to be
-  determined by runtime E7/EC probing, not by ACPI ID. No public source
-  maps `DLL0508` to a protocol version.
-- The exact 9-byte PinnacleAG packet bit layout — to be established from
-  REA/Ghidra decompilation of `pinna1p4.c` code paths plus runtime packet
-  capture, before any decoder for that mode is enabled.
+- The raw packets this pad sends while the vendor driver is running. Static
+  analysis says 6-byte v3 packets; a capture is planned
+  (`docs/PARITY-PLAN.md`, M1).

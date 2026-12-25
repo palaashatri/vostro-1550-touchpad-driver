@@ -53,25 +53,23 @@ Decode formulas (kernel-documented):
 
 v1/v2 absolute-mode entry (kernel-documented "knock" sequences):
 disable/enable toggling (`4×F5` then `F4`, then `F0` SETPOLL while
-configuring; stream mode on with `EA`). v3+ uses EC command-mode
-registers. **None of these command sequences is sent by this driver yet**
-(Phase 2, `docs/ARCHITECTURE.md`).
+configuring; stream mode on with `EA`). This driver does not send the
+v1/v2 sequences. v3+ uses EC command-mode registers; the transform build
+sends the Linux v3 register init when it is triggered (`docs/PHASE2.md`).
 
-## Unknowns specific to DLL0508 / Vostro 1550 (do not guess)
+## This unit (Vostro 1550, `DLL0508`)
 
-1. **Protocol version of this unit** (v1/v2/v3/…): determined only by
-   running the E6/E7/EC probe on the hardware.
-2. **"PinnacleAG" 9-byte mode:** the vendor INF section for DLL0508
-   (`MouFilter_Inst_W8_Dell_M12_04` + `[PAG1p4_Multi.AddReg]`) writes
-   `PinnacleAG_PacketSize=9`, and the vendor binary contains
-   `pinnacle.c` / `pinna1p4.c` modules. REA/Ghidra decompilation of
-   `Apfiltr.sys` (782 functions, `evidence/decompiled-apfiltr/`) now
-   establishes the vendor-side layouts — see "Vendor packet modes
-   (REA evidence)" below. These are **not** the Linux v3 layouts and
-   must not be conflated with them. Which collector DLL0508 actually
-   runs depends on runtime probe-signature bytes, so this project's
-   decoder still deliberately refuses vendor-mode input until the
-   Phase 2 probe + capture confirms the path on hardware.
+1. **Protocol: ALPS v3 "Pinnacle".** Read from the hardware on
+   2026-12-20: E7 = `73 02 64`, EC = `88 07 9d` (`docs/LEDGER.md` §1).
+   Linux `alps_identify()` maps the same reply to v3.
+2. **Packet size: 6 bytes.** The driver runs this pad in Linux v3 6-byte
+   mode, and static analysis shows the vendor driver frames it as 6 bytes
+   too. The INF's `PinnacleAG_PacketSize=9` is a device-family default
+   and does not put this pad in a 9-byte mode (`docs/REA-VENDOR-RE.md`
+   §3.2 and §6.0). Vendor-mode packets have not been captured yet.
+
+Still unknown:
+
 3. **Coordinate maxima for this unit:** vendor registry reports
    `XResolution=1056`, `YResolution=800`. How those map to raw device
    coordinates in each mode requires capture/probe evidence.
@@ -89,7 +87,13 @@ transcribed from pseudocode (subject to the Ghidra 12.2.0
 if-chains, but treat all of this as decompiler output, not source).
 
 Per-byte dispatcher `FUN_0001e330` routes by probe-signature bytes
-stored at devExt+0x101..0x103:
+stored at devExt+0x101..0x103.
+
+**This pad (`88 07 9d`) takes neither of the first two paths below.** The
+GP branch tests byte `+0x103` first: only `0x89`/`0x8a` reach
+`FUN_0001e198`; everything else, including `0x9d`, goes to
+`FUN_00023788`, which uses fixed 6-byte packets with the Linux v3
+position and bitmap layouts. Details: `docs/REA-VENDOR-RE.md` §6.0.
 
 - **Signature `(b0==0x88) && ((b1&0xb0)==0xb0)` → MT collector**
   `FUN_0006b0e8` (buffer `DAT_844a8`): sync requires
@@ -109,7 +113,7 @@ stored at devExt+0x101..0x103:
   - SP (trackstick) sub-decoder in the same function:
     `X = ((p3<<2 ^ p2)&0x40)^p2`, `Z = ((p3>>1 ^ p5)&0x40)^p5`,
     `Y = (p3&0x20)*2 | (p3&7) | (p4&0xb8)` — Vostro 1550 has no stick.
-- **Otherwise → GP collector** (buffer `DAT_84330`): first byte must
+- **Byte 3 is `0x89`/`0x8a` → GP collector** (buffer `DAT_84330`): first byte must
   satisfy `(b&0x8f)==0x8f`, later bytes bit7 clear; store index is
   `state & 0xf`, state advances `% PacketSizeField` in `FUN_0001e198`.
   Completion handlers:
@@ -130,8 +134,8 @@ two bits select the `FUN_0001d390` byte-index variant
 (`iVar4=(size&3)!=0 ? 4:3` coord byte, `iVar5=3/4` button byte); 9
 selects the same variant as 6.
 
-`FUN_0001d390` GP position decode (vendor layout — differs from Linux
-v3: X low bits come from `p0` bits 3-2, not 5-4; Z is `(p5&0x3f)*2`):
+`FUN_0001d390` GP position decode. X and Y are identical to Linux v3
+(the X low bits are `p0` bits 5-4); only Z differs, `(p5&0x3f)*2`:
 
 ```
 X = (((byte[iVar4]&0x30) | (p0>>2 & 0xc)) >> 2) | ((p1&0x7f)<<4)
@@ -143,10 +147,33 @@ Button-byte packing in both helpers is internal (devExt+0x3082/0x301c
 bit shuffles); a clean L/R/M mapping for vendor modes is **not**
 claimed here. Coordinate maxima for vendor modes are likewise not
 asserted — `XResolution=1056/YResolution=800` scaling between raw
-coords and `MOUSE_INPUT_DATA` was not traced end-to-end. Still unknown:
-which collector a DLL0508 unit actually enters (needs its runtime
-signature bytes 0x101..0x103), and `FUN_00023788` (the alternate GP
-completion when signature byte 3 ∉ {0x89,0x8a}) was not read.
+coords and `MOUSE_INPUT_DATA` was not traced end-to-end.
+
+## Refinement from the GhidraMCP + REA second pass (2026-12-25)
+
+A deeper pass on the live installed `Apfiltr.sys` using **REA 7.1.0** and
+**GhidraMCP 2.0 + Ghidra 12.2** (see `docs/REA-VENDOR-RE.md`; the raw evidence
+files are kept locally, not in this repository) resolves several of the
+unknowns above and corrects one earlier conflation:
+
+- **E7 signature table** (`0x81750` / flags `0x817a0`, 25 entries) and
+  `SupportDevices` bitmask (`devExt+0x78`, INF `0x003fffff`) govern which
+  init profile (6 records at `0x818b0`) and command state machine run.
+  This pad's `73 02 64` gives flags `0x800414ad` and init profile 0. The INF's
+  `Target_ID` (`73 02 50`) is a family default, not this pad's signature.
+- **EC signature bytes** `devExt+0x101..0x103` select the packet path:
+  `88 b? xx` (`b&0xb0==0xb0`, `APF\T3B`) = 6-byte MT two-finger collector;
+  `88 08 xx` (`APF\T3S`) = fixed 6-byte GP;
+  `88 07 89`/`88 07 8a` = `PacketSize` framing (the 9-byte mode);
+  other `88 07 xx`, **including this pad's `88 07 9d`** (`APF\AGP`) = 6-byte GP.
+- **9-byte mode, not used by this pad:** a **16×12 semi-MT touch bitmap**
+  accumulated over 3 packets by `ApfGpAssembleTouchBitmap` (`0x1dac0`).
+- **Registration surface**: 709 unique registry value names (786 call sites),
+  of which 151 are set on this machine, and 124 vendor IOCTLs
+  (`0xD8262408..0xD8262B0C`).
+
+The signature bytes were observed on hardware. The vendor code paths above are
+static analysis and still need a capture (`docs/PARITY-PLAN.md`, M1).
 
 ## Verification status
 
@@ -155,6 +182,8 @@ completion when signature byte 3 ∉ {0x89,0x8a}) was not read.
 - Vendor-mode layouts above: REA/Ghidra decompilation evidence only;
   no hardware capture yet. See `docs/REA-ANALYSIS.md`.
 - Hardware (2026-12-13): observe-only filter validated live (loads,
-  basic input passes, gestures absent by design). Runtime signature
-  bytes (devExt+0x101..0x103 on a DLL0508 unit) still unobserved —
-  Phase 2 probe needed. See `docs/BUILD.md` validation log.
+  basic input passes, gestures absent by design). See `docs/BUILD.md`
+  validation log.
+- Hardware (2026-12-20): signature read (E7 `73 02 64`, EC `88 07 9d`), v3
+  register init succeeded, and pointer, buttons, vertical two-finger scroll and
+  taps worked, though taps were imprecise. See `docs/LEDGER.md` §4.
