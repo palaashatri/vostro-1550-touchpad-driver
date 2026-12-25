@@ -72,9 +72,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed: $LASTEXITCODE" }
           Get-ChildItem $pkg | Format-Table Name, Length
 
-      - name: Decoder unit tests
+      - name: Decoder and portable-core unit tests (/WX)
         shell: cmd
         run: tests\build.cmd
+
+      - name: Strict C99 portable-core check (clang -Werror)
+        shell: cmd
+        run: |
+          clang -std=c99 -Wall -Wextra -Werror -fsyntax-only driver\shared\alps_core.c
+          clang -std=c99 -Wall -Wextra -Werror -fsyntax-only tests\core_tests.c
+          clang -std=c99 -Wall -Wextra -Werror -fsyntax-only tests\replay_tests.c
 
       - name: Build settings app
         shell: cmd
