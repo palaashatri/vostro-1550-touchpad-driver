@@ -9,6 +9,9 @@
  * uint8 byte, 7 pad bytes. Packets are 6-byte ALPS v3 (vendor decode when
  * ALPS_DECODE_VENDOR_V3 is set) and decoded events are counted/summarised.
  */
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS /* MSVC CRT deprecates fopen(); C99 portable */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
