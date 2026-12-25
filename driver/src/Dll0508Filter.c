@@ -301,11 +301,19 @@ Dll0508Filter_CreateControlDevice(_In_ WDFDRIVER Driver)
  * Read-only: exposes timestamped raw PS/2 bytes from the ISR ring so a
  * user-mode recorder can log what the pad sends while ApfiltrService runs.
  * This build contains no command-sending code. */
+/*
+ * One 16-byte record per raw pad byte. Pad[0..3] carry the cumulative count
+ * of bytes lost because the reader fell behind the ring (little endian
+ * uint32), counted only by the IOCTL; Pad[4..6] are zero. Recordings made
+ * before this layout have zeros there, which reads as "0 lost".
+ */
 typedef struct _DLL0508_CAPTURE_ENTRY {
     ULONGLONG Ticks;    /* KeQueryInterruptTime, 100 ns units */
     UCHAR Byte;
-    UCHAR Pad[7];
+    UCHAR Pad[7];       /* [0..3] lost bytes, LE uint32; [4..6] zero */
 } DLL0508_CAPTURE_ENTRY;
+
+C_ASSERT(sizeof(DLL0508_CAPTURE_ENTRY) == 16);
 
 static volatile PVOID g_CaptureDevice;
 static volatile LONG g_CaptureFilterCount;
@@ -322,8 +330,8 @@ Dll0508Filter_EvtCaptureIoControl(
 {
     PDLL0508_FILTER_CONTEXT ctx;
     DLL0508_CAPTURE_ENTRY *out = NULL;
-    size_t maxEntries, count = 0;
-    LONG write, read, available;
+    size_t maxEntries, count = 0, i;
+    ULONG write, read, available, gone, lost;
     KIRQL oldIrql;
     NTSTATUS status;
 
@@ -349,26 +357,51 @@ Dll0508Filter_EvtCaptureIoControl(
         WdfRequestComplete(Request, STATUS_DEVICE_NOT_CONNECTED);
         return;
     }
-    write = ctx->RingWrite;
-    read = ctx->CaptureRead;
+    write = (ULONG)ctx->RingWrite;
+    KeMemoryBarrier();
+    read = (ULONG)ctx->CaptureRead;
+    /* Consumer fell behind: the oldest bytes were overwritten. Count them
+     * here (the ISR does not count) and skip to the oldest kept. */
+    lost = capture_ring_overwritten(read, write, DLL0508_RING_SIZE);
+    read += lost;
     available = write - read;
-    if (available > (LONG)DLL0508_RING_SIZE) {
-        /* Consumer fell behind: skip overwritten bytes, report loss. */
-        InterlockedExchange(&ctx->RingLost,
-                            InterlockedExchange(&ctx->RingLost, 0) + (available - (LONG)DLL0508_RING_SIZE));
-        read = write - (LONG)DLL0508_RING_SIZE;
-        available = (LONG)DLL0508_RING_SIZE;
-    }
-    if ((size_t)available > maxEntries) available = (LONG)maxEntries;
+    if ((size_t)available > maxEntries) available = (ULONG)maxEntries;
     for (count = 0; count < (size_t)available; count++) {
-        LONG idx = (read + (LONG)count) & (LONG)DLL0508_RING_MASK;
+        ULONG idx = (read + (ULONG)count) & DLL0508_RING_MASK;
         out[count].Ticks = ctx->RingTime[idx];
         out[count].Byte = ctx->Ring[idx];
-        out[count].Pad[0] = out[count].Pad[1] = out[count].Pad[2] = 0;
-        out[count].Pad[3] = out[count].Pad[4] = out[count].Pad[5] = 0;
-        out[count].Pad[6] = out[count].Pad[7] = 0;
     }
-    InterlockedExchange(&ctx->CaptureRead, read + (LONG)count);
+    /* The ISR keeps running on another CPU. Drop every copied entry that it
+     * may have overwritten meanwhile and count it as lost, so the returned
+     * bytes and the loss count always describe the same data. */
+    KeMemoryBarrier();
+    gone = capture_ring_overwritten(read, (ULONG)ctx->RingWrite,
+                                    DLL0508_RING_SIZE);
+    if (gone > 0) {
+        if ((size_t)gone >= count) {
+            /* Nothing is left to carry the new loss count. Fail the read, so
+             * the caller cannot take it for "no data, no loss". The cursor
+             * has not moved, so the next read counts these bytes. */
+            KeReleaseSpinLock(&g_CtxLock, oldIrql);
+            WdfRequestComplete(Request, STATUS_DATA_OVERRUN);
+            return;
+        }
+        count -= gone;
+        RtlMoveMemory(out, out + gone, count * sizeof(*out));
+        lost += gone;
+        read += gone;
+    }
+    lost = lost + (ULONG)InterlockedExchangeAdd(&ctx->RingLost, (LONG)lost);
+    for (i = 0; i < count; i++) {
+        out[i].Pad[0] = (UCHAR)(lost & 0xFFu);
+        out[i].Pad[1] = (UCHAR)((lost >> 8) & 0xFFu);
+        out[i].Pad[2] = (UCHAR)((lost >> 16) & 0xFFu);
+        out[i].Pad[3] = (UCHAR)((lost >> 24) & 0xFFu);
+        out[i].Pad[4] = 0;
+        out[i].Pad[5] = 0;
+        out[i].Pad[6] = 0;
+    }
+    InterlockedExchange(&ctx->CaptureRead, (LONG)(read + (ULONG)count));
     KeReleaseSpinLock(&g_CtxLock, oldIrql);
 
     WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS,
@@ -647,7 +680,26 @@ Dll0508Filter_ApplyTuning(
     ULONG tapEnabled = (ULONG)DLL0508_DEFAULT_TAP_ENABLED;
     ULONG tapMoveMax = (ULONG)DLL0508_DEFAULT_TAP_MOVE_MAX;
     ULONG tapTimeMs = (ULONG)DLL0508_DEFAULT_TAP_TIME_MS;
+    ULONG vendorParity = (ULONG)DLL0508_DEFAULT_VENDOR_PARITY;
+    ULONG enableThreePress = (ULONG)DLL0508_DEFAULT_ENABLE_THREE_PRESS;
+    ULONG enableThreeFlick = (ULONG)DLL0508_DEFAULT_ENABLE_THREE_FLICK;
+    ULONG enablePinch = (ULONG)DLL0508_DEFAULT_ENABLE_PINCH;
     LONG value;
+
+    /* PASSIVE_LEVEL only: this function reads the registry. The ISR never
+     * calls it; BuildCoreConfig reads the fields stored below instead. */
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_VENDOR_PARITY_VALUE,
+        (ULONG)DLL0508_DEFAULT_VENDOR_PARITY, &vendorParity);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_ENABLE_THREE_PRESS_VALUE,
+        (ULONG)DLL0508_DEFAULT_ENABLE_THREE_PRESS, &enableThreePress);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_ENABLE_THREE_FLICK_VALUE,
+        (ULONG)DLL0508_DEFAULT_ENABLE_THREE_FLICK, &enableThreeFlick);
+    (void)Dll0508Filter_ReadULongValue(
+        Ctx, DLL0508_ENABLE_PINCH_VALUE,
+        (ULONG)DLL0508_DEFAULT_ENABLE_PINCH, &enablePinch);
 
     (void)Dll0508Filter_ReadULongValue(
         Ctx, DLL0508_SCROLL_STEP_VALUE,
@@ -698,6 +750,11 @@ Dll0508Filter_ApplyTuning(
     InterlockedExchange(&Ctx->TapTimeMs, value);
 
     InterlockedExchange(&Ctx->TapEnabled, (tapEnabled != 0) ? 1 : 0);
+
+    InterlockedExchange(&Ctx->VendorParity, (vendorParity != 0) ? 1 : 0);
+    InterlockedExchange(&Ctx->EnableThreePress, (enableThreePress != 0) ? 1 : 0);
+    InterlockedExchange(&Ctx->EnableThreeFlick, (enableThreeFlick != 0) ? 1 : 0);
+    InterlockedExchange(&Ctx->EnablePinch, (enablePinch != 0) ? 1 : 0);
 }
 #endif /* DLL0508_ENABLE_TRANSFORM */
 
@@ -1009,6 +1066,14 @@ Dll0508Filter_EvtDeviceAdd(
                             DLL0508_DEFAULT_TAP_MOVE_MAX);
         InterlockedExchange(&ctx->TapTimeMs,
                             DLL0508_DEFAULT_TAP_TIME_MS);
+        InterlockedExchange(&ctx->VendorParity,
+                            DLL0508_DEFAULT_VENDOR_PARITY);
+        InterlockedExchange(&ctx->EnableThreePress,
+                            DLL0508_DEFAULT_ENABLE_THREE_PRESS);
+        InterlockedExchange(&ctx->EnableThreeFlick,
+                            DLL0508_DEFAULT_ENABLE_THREE_FLICK);
+        InterlockedExchange(&ctx->EnablePinch,
+                            DLL0508_DEFAULT_ENABLE_PINCH);
 #endif
 #if DLL0508_ENABLE_PROBE
         /* Bring-up work item exists; the arm itself is read (and
@@ -1431,12 +1496,9 @@ Dll0508Filter_CoreEmit(
     USHORT wheelData = (USHORT)(Ev->data * DLL0508_WHEEL_DELTA);
 
     if (Ev->kind == ALPS_CORE_EVT_ZOOM) {
-        /* Pinch zoom is emitted as a standard wheel step; a companion app
-         * can translate tagged wheel events into Ctrl+wheel when desired. */
-        Dll0508Filter_QueueInput(a->Ctx, a->CurrentInput,
-                                 MOUSE_MOVE_RELATIVE,
-                                 (USHORT)(MOUSE_WHEEL | Ev->button_flags),
-                                 wheelData, 0, 0);
+        /* Pinch zoom is dropped. Zoom is Ctrl+wheel, and a mouse driver
+         * cannot send Ctrl; a plain MOUSE_WHEEL would scroll instead of
+         * zoom. No companion app exists to add the modifier, so emit nothing. */
         return;
     }
 
@@ -1464,14 +1526,17 @@ Dll0508Filter_DecodeFlags(
 }
 #endif
 
+/*
+ * Runs at DIRQL from the ISR (via ReportPosition). It must not call the
+ * registry or any PASSIVE_LEVEL function: every value comes from context
+ * fields that Dll0508Filter_ApplyTuning stored at PASSIVE_LEVEL.
+ */
 static VOID
 Dll0508Filter_BuildCoreConfig(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
     _Out_ alps_core_config_t *cfg
     )
 {
-    ULONG vendorParity = 0;
-
     alps_core_config_init(cfg);
     cfg->pointer_speed = (Ctx->PointerSpeed > 0)
         ? (UINT32)Ctx->PointerSpeed : (UINT32)DLL0508_DEFAULT_POINTER_SPEED;
@@ -1489,30 +1554,47 @@ Dll0508Filter_BuildCoreConfig(
     cfg->tap_lockout_ms = (UINT32)(DLL0508_TAP_LOCKOUT_TICKS / 10000ULL);
 
 #if DLL0508_ENABLE_VENDOR_PARITY
-    /* Vendor-aligned defaults (M3/M4/M6) are ON by default for this pad's
-     * probed signature; set VendorParity=0 to opt back into legacy tuning. */
-    if (Dll0508Filter_DecodeFlags(Ctx) != 0 &&
-        Dll0508Filter_ReadULongValue(Ctx, DLL0508_VENDOR_PARITY_VALUE, 1,
-                                     &vendorParity) &&
-        vendorParity != 0) {
+    /* Vendor-aligned tuning runs only when VendorParity=1 (default 0) and
+     * the pad's probed signature matches. The gesture switches stay off
+     * unless their own value is set to 1. */
+    if (Ctx->VendorParity != 0 && Dll0508Filter_DecodeFlags(Ctx) != 0) {
+        UINT32 scrollStep;
+        UINT32 tapMoveMax;
+
         alps_core_config_vendor_defaults(cfg);
-        /* Keep user-tuned Parameters values in force. */
+
+        /* Keep the user's sliders in force (Touchpad Settings). */
         cfg->pointer_speed = (Ctx->PointerSpeed > 0)
             ? (UINT32)Ctx->PointerSpeed : cfg->pointer_speed;
         cfg->pointer_accel = (Ctx->PointerAccel > 0)
             ? (UINT32)Ctx->PointerAccel : 0u;
-        cfg->scroll_step = (Ctx->ScrollStep > 0)
-            ? (UINT32)Ctx->ScrollStep : cfg->scroll_step;
+        scrollStep = (Ctx->ScrollStep > 0)
+            ? (UINT32)Ctx->ScrollStep : (UINT32)DLL0508_DEFAULT_SCROLL_STEP;
+        cfg->scroll_step = scrollStep;
         cfg->scroll_flags = (UINT32)Ctx->ScrollFlags;
         cfg->tap_enabled = (Ctx->TapEnabled != 0) ? 1u : 0u;
-        /* Recording-driven tuning (tests/fixtures/gestures.bin): vendor
-         * Allowed_fingerMovement_forTap (120) reduces tap/wrong-click errors
-         * vs the legacy 30-count TapMoveMax; keep the vendor value here. */
+        /* Vendor cell sizes scale with the ScrollStep slider: the default
+         * slider (80) gives the vendor 75 and 100 counts. */
+        cfg->scroll_cell_v = (DLL0508_VENDOR_CELL_V * scrollStep) /
+                             (UINT32)DLL0508_DEFAULT_SCROLL_STEP;
+        if (cfg->scroll_cell_v < 1u) cfg->scroll_cell_v = 1u;
+        cfg->scroll_cell_h = (DLL0508_VENDOR_CELL_H * scrollStep) /
+                             (UINT32)DLL0508_DEFAULT_SCROLL_STEP;
+        if (cfg->scroll_cell_h < 1u) cfg->scroll_cell_h = 1u;
+        /* Vendor tap travel scales with the TapMoveMax slider (default 30). */
+        tapMoveMax = (Ctx->TapMoveMax > 0)
+            ? (UINT32)Ctx->TapMoveMax : (UINT32)DLL0508_DEFAULT_TAP_MOVE_MAX;
+        cfg->tap_move_max = (DLL0508_VENDOR_TAP_MOVE_MAX * tapMoveMax) /
+                            (UINT32)DLL0508_DEFAULT_TAP_MOVE_MAX;
+        if (cfg->tap_move_max < 1u) cfg->tap_move_max = 1u;
         cfg->tap_time_ms = (Ctx->TapTimeMs > 0)
             ? (UINT32)Ctx->TapTimeMs : cfg->tap_time_ms;
+
+        /* Gesture switches, each its own off switch (default 0). */
+        cfg->enable_three_press = (Ctx->EnableThreePress != 0) ? 1u : 0u;
+        cfg->enable_three_flick = (Ctx->EnableThreeFlick != 0) ? 1u : 0u;
+        cfg->enable_pinch = (Ctx->EnablePinch != 0) ? 1u : 0u;
     }
-#else
-    UNREFERENCED_PARAMETER(vendorParity);
 #endif
 }
 
@@ -1569,16 +1651,16 @@ Dll0508Filter_IsrHook(
     /* Observe: stash the byte. Runs at the mouse ISR's IRQL, so only
      * interlocked scalar ops and preallocated memory are used here. */
     if (DataByte != NULL) {
-        LONG index = InterlockedIncrement(&ctx->RingWrite) - 1;
+        /* Only this ISR moves RingWrite. Store the entry first, then publish
+         * it, so a reader never sees a slot that is not filled yet. */
+        LONG index = ctx->RingWrite;
         ctx->Ring[index & (LONG)DLL0508_RING_MASK] = *DataByte;
-        InterlockedIncrement(&ctx->ObservedBytes);
 #if DLL0508_ENABLE_CAPTURE
+        /* Lost bytes are counted only by the capture IOCTL, once. */
         ctx->RingTime[index & (LONG)DLL0508_RING_MASK] = KeQueryInterruptTime();
-        if (index >= (LONG)DLL0508_RING_SIZE &&
-            index - ctx->CaptureRead >= (LONG)DLL0508_RING_SIZE) {
-            InterlockedIncrement(&ctx->RingLost);
-        }
 #endif
+        InterlockedIncrement(&ctx->RingWrite);
+        InterlockedIncrement(&ctx->ObservedBytes);
     }
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
@@ -2122,6 +2204,7 @@ Dll0508Filter_ResetTransformState(_In_ PDLL0508_FILTER_CONTEXT ctx)
     ctx->MoveAccumX = 0;
     ctx->MoveAccumY = 0;
     ctx->TouchActive = FALSE;
+    ctx->Core.contact_latched = 0; /* the next touch needs full pressure again */
     ctx->TouchMaxFingers = 0;
     ctx->TouchStartX = 0;
     ctx->TouchStartY = 0;

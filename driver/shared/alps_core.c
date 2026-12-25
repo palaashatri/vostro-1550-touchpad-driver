@@ -1,6 +1,9 @@
 /*
  * alps_core.c - portable pointer, tap and scroll decisions for ALPS v3 pads.
  * See alps_core.h and docs/PARITY-PLAN.md (M2).
+ *
+ * Runs at DIRQL in the driver: no memset, no libc, no floating point, no
+ * registry or other PASSIVE_LEVEL calls.
  */
 #include "alps_core.h"
 
@@ -35,13 +38,26 @@ void alps_core_config_init(alps_core_config_t *cfg)
     cfg->scroll_cell_h = 0;
     cfg->scroll_lock_ms = 0;
     cfg->jump_init_threshold = 0;
+
+    /* M6 gestures are off; every field is set so no caller sees garbage. */
+    cfg->enable_three_press = 0;
+    cfg->enable_three_flick = 0;
+    cfg->enable_pinch = 0;
+    cfg->three_press_ms = 300;
+    cfg->three_press_max_ms = 1500;
+    cfg->flick_min_move = 50;
+    cfg->flick_max_ms = 250;
+    cfg->pinch_threshold = 4;
+    cfg->three_finger_no_scroll = 0;
 }
 
 void alps_core_config_vendor_defaults(alps_core_config_t *cfg)
 {
     if (!cfg) return;
     alps_core_config_init(cfg);
-    cfg->pointer_speed = 100;         /* APF\AGP CursorSpeedScale_GP */
+    /* pointer_speed stays at the config_init value (25). Review B9: raw 100%
+     * was reported by the owner as far too fast, and Dell's
+     * CursorSpeedScale_GP=100 is not known to mean raw counts. */
     cfg->min_contact_z = 30;          /* ZAdjust_ZThresh (vendor pressure scale) */
     cfg->scroll_decide_threshold = 35;/* ScrollDecideThreshold_X/Y */
     cfg->scroll_cancel_angle_deg = 30;/* ScrollCancelAngle_X/Y */
@@ -49,12 +65,18 @@ void alps_core_config_vendor_defaults(alps_core_config_t *cfg)
     cfg->scroll_cell_h = 100;         /* Scroll_H_CellSize */
     cfg->scroll_lock_ms = 100;        /* ScrollLock_Period */
 
-    /* M6: gestures enabled in Dell's settings on this machine. */
-    cfg->max_tap_fingers = 2; /* Dell uses explicit 3Press, not 3-finger tap */
-    cfg->tap_move_max = 120;  /* Allowed_fingerMovement_forTap (0x78) */
-    cfg->enable_three_press = 1;
-    cfg->enable_three_flick = 1;
-    cfg->enable_pinch = 1;
+    /* 3-finger tap is a middle click (max 3 fingers). A contact that ever
+     * reaches 4 fingers never taps (palm rule). */
+    cfg->max_tap_fingers = 3;
+    cfg->tap_move_max = 120;          /* Allowed_fingerMovement_forTap (0x78) */
+    /* Once a contact reaches 3 fingers it never moves the pointer or scrolls
+     * until lift, and 3-finger contacts are always owned by the gesture code. */
+    cfg->three_finger_no_scroll = 1;
+
+    /* M6 gestures stay off until the owner picks them (docs/PARITY-STATUS.md). */
+    cfg->enable_three_press = 0;
+    cfg->enable_three_flick = 0;
+    cfg->enable_pinch = 0;
     cfg->three_press_ms = 300;        /* MT_3Press_thresh_pcount=30 @ ~100 Hz */
     cfg->three_press_max_ms = 1500;   /* reject long palm holds */
     cfg->flick_min_move = 50;         /* raw counts */
@@ -81,7 +103,12 @@ void alps_core_state_init(alps_core_state_t *st)
     st->touch_expired = 0;
     st->touch_button_seen = 0;
     st->touch_tap_blocked = 0;
+    st->touch_x_map = 0;
+    st->touch_y_map = 0;
+    st->touch_x_shift = 0;
+    st->touch_y_shift = 0;
     st->tap_lockout_ticks = 0;
+    st->contact_latched = 0;
     st->finger_count = 0;
     st->scroll_active = 0;
     st->scroll_last_x = 0;
@@ -116,6 +143,7 @@ void alps_core_reset_transient(alps_core_state_t *st)
     st->touch_active = 0;
     st->touch_tap_blocked = 0;
     st->tap_lockout_ticks = 0;
+    st->contact_latched = 0;
     st->scroll_active = 0;
     st->scroll_accum_x = 0;
     st->scroll_accum_y = 0;
@@ -201,17 +229,6 @@ static int32_t scale_delta(uint32_t speed_percent, int32_t delta,
     return out;
 }
 
-/* Vendor cell-quantized scroll (FUN_00050884) in coordinate direction:
- * sign = (current > anchor) ? +1 : -1;
- * notches = (sign * cell/2 + (current - anchor)) / cell.
- * For vertical Y-down coordinates, wheel-up (+notches) is -notches here. */
-static int32_t cell_notches(int32_t anchor, int32_t current, uint32_t cell)
-{
-    int32_t sign = (current > anchor) ? 1 : -1;
-    int32_t biased = (sign * (int32_t)cell) / 2 + (current - anchor);
-    return biased / (int32_t)cell;
-}
-
 static uint16_t tap_click_flags(uint32_t fingers)
 {
     if (fingers >= 3u) return (uint16_t)(ALPS_EVT_MIDDLE_DOWN | ALPS_EVT_MIDDLE_UP);
@@ -229,6 +246,43 @@ static int32_t map_span(uint32_t map)
         }
     }
     return (lo < 0) ? 0 : (hi - lo);
+}
+
+/* Cells the whole finger map moved between two packets: both edges must move
+ * the same way. A finger that lands late or lifts early moves only one edge,
+ * so it counts as 0. */
+static int32_t map_shift(uint32_t from, uint32_t to)
+{
+    int32_t lo_from = -1, hi_from = -1, lo_to = -1, hi_to = -1, lo, hi, i;
+    for (i = 0; i < 16; i++) {
+        if (from & (1u << i)) {
+            if (lo_from < 0) lo_from = i;
+            hi_from = i;
+        }
+        if (to & (1u << i)) {
+            if (lo_to < 0) lo_to = i;
+            hi_to = i;
+        }
+    }
+    if (lo_from < 0 || lo_to < 0) return 0;
+    lo = lo_to - lo_from;
+    hi = hi_to - hi_from;
+    if (lo > 0 && hi > 0) return (lo < hi) ? lo : hi;
+    if (lo < 0 && hi < 0) return (lo > hi) ? lo : hi;
+    return 0;
+}
+
+/* A contact whose finger map moved two cells is a swipe, not a tap. During a
+ * fast swipe the pad can report z = 0 and repeat the last x and y, so the map
+ * is then the only sign of movement. */
+static void track_tap_map(alps_core_state_t *st, uint32_t x_map, uint32_t y_map)
+{
+    st->touch_x_shift += map_shift(st->touch_x_map, x_map);
+    st->touch_y_shift += map_shift(st->touch_y_map, y_map);
+    if (x_map) st->touch_x_map = x_map;
+    if (y_map) st->touch_y_map = y_map;
+    if (abs_i32(st->touch_x_shift) >= 2u || abs_i32(st->touch_y_shift) >= 2u)
+        st->touch_moved = 1u;
 }
 
 static void emit_zoom(alps_core_emit_fn emit, void *user, int32_t steps)
@@ -253,11 +307,35 @@ static void emit_zoom(alps_core_emit_fn emit, void *user, int32_t steps)
     }
 }
 
+/* Ends a 3-finger press or flick in progress: releases a held middle button
+ * and clears the gesture. Returns 1 when a press was released. */
+static uint32_t end_three_gesture(alps_core_state_t *st,
+                                  alps_core_emit_fn emit, void *user,
+                                  uint64_t now_ticks)
+{
+    uint32_t released = 0u;
+    if (st->three_press_down) {
+        alps_core_event_t ev;
+        ev.kind = ALPS_CORE_EVT_BUTTON;
+        ev.button_flags = ALPS_EVT_MIDDLE_UP;
+        ev.dx = ev.dy = ev.data = 0;
+        emit(user, &ev);
+        st->three_press_down = 0u;
+        st->three_press_lockout_ticks = now_ticks + 400u * TICKS_PER_MS;
+        released = 1u;
+    }
+    st->gesture_active = 0u;
+    st->gesture_fingers = 0;
+    return released;
+}
+
 /* M6 gesture recognition: 3-finger press, 3-finger flick, semi-MT pinch.
- * Returns 1 when the packet was consumed by a gesture (suppress normal
- * pointer/tap/scroll decisions), 0 otherwise.
- * Palm rejection: a wide electrode-map span (>= 9 grid units) during the
- * current contact marks palm_active and suppresses all M6 gestures until lift. */
+ * Returns 1 when the packet is consumed by gesture/palm handling (the caller
+ * must then not move the pointer, scroll or wheel for it), 0 otherwise.
+ *
+ * Palm rejection: a wide electrode-map span (>= 9 grid units) with 3+ fingers
+ * that lasts 1.2 s latches palm_active until a full lift. A latched palm
+ * consumes every contact packet, so it never moves, scrolls or clicks. */
 static uint32_t core_gestures(alps_core_state_t *st,
                               const alps_core_config_t *cfg,
                               int32_t x, int32_t y, int32_t z, uint32_t contact,
@@ -286,36 +364,34 @@ static uint32_t core_gestures(alps_core_state_t *st,
         }
     }
 
-    /* Pinch: compact multi-finger contact (no palm). Firmware finger-count
-     * bits often saturate at 4 on this pad, so rely on the electrode span
-     * rather than requiring fingers == 2. */
+    /* Pinch: two fingers only, zoom steps only. It never sets the 3-finger
+     * gesture state and never returns early, so the rest of the packet is
+     * still processed. */
     if (cfg->enable_pinch && !st->palm_active && contact &&
-        fingers >= 2u && (x_map || y_map)) {
+        fingers == 2u && (x_map || y_map)) {
+        int32_t thr = (int32_t)(cfg->pinch_threshold ? cfg->pinch_threshold : 4u);
         span = map_span(x_map);
         if ((uint32_t)map_span(y_map) > span) span = (uint32_t)map_span(y_map);
         if (st->pinch_last_dist == 0) {
             st->pinch_last_dist = (int32_t)span;
             st->pinch_accum = 0;
-            st->gesture_active = 1u;
         } else {
             int32_t delta = (int32_t)span - st->pinch_last_dist;
-            int32_t thr = (int32_t)(cfg->pinch_threshold ? cfg->pinch_threshold : 4u);
+            int32_t steps = 0;
             st->pinch_last_dist = (int32_t)span;
             st->pinch_accum += delta;
             if (st->pinch_accum >= thr || st->pinch_accum <= -thr) {
-                int32_t steps = st->pinch_accum / thr;
+                steps = st->pinch_accum / thr;
                 if (steps == 0) steps = (st->pinch_accum > 0) ? 1 : -1;
                 emit_zoom(emit, user, steps);
                 st->pinch_accum -= steps * thr;
+                st->touch_moved = 1u;
             }
         }
-        st->touch_moved = 1u;
-        return 1u;
     }
     if (st->pinch_last_dist != 0 && (!contact || fingers != 2u)) {
         st->pinch_last_dist = 0;
         st->pinch_accum = 0;
-        if (st->gesture_active) st->gesture_active = 0u;
     }
 
     press_ms = (cfg->three_press_ms ? cfg->three_press_ms : 300u) * TICKS_PER_MS;
@@ -323,24 +399,30 @@ static uint32_t core_gestures(alps_core_state_t *st,
     flick_ms = (cfg->flick_max_ms ? cfg->flick_max_ms : 250u) * TICKS_PER_MS;
     move_max = cfg->tap_move_max ? cfg->tap_move_max : 30u;
 
+    /* A 3-finger contact that changes finger count ends its press. */
     if (contact && st->gesture_active && st->gesture_fingers >= 3u && fingers != 3u) {
-        if (st->three_press_down) {
-            alps_core_event_t ev;
-            ev.kind = ALPS_CORE_EVT_BUTTON;
-            ev.button_flags = ALPS_EVT_MIDDLE_UP;
-            ev.dx = ev.dy = ev.data = 0;
-            emit(user, &ev);
-            st->three_press_down = 0u;
-            st->three_press_lockout_ticks = now_ticks + 400u * TICKS_PER_MS;
-        }
-        st->gesture_active = 0u;
-        st->gesture_fingers = 0;
+        (void)end_three_gesture(st, emit, user, now_ticks);
         st->three_press_fired = 1u;
     }
 
-    if (contact && fingers == 3u &&
-        (cfg->enable_three_press || cfg->enable_three_flick) &&
-        !st->palm_active) {
+    /* Palm latched: release any press, then consume the packet. */
+    if (contact && st->palm_active) {
+        if (st->gesture_active) {
+            (void)end_three_gesture(st, emit, user, now_ticks);
+            st->three_press_fired = 1u;
+        }
+        return 1u;
+    }
+
+    /* 4+ fingers: palm or multi-finger rest, never scroll or move. */
+    if (contact && fingers >= 4u) return 1u;
+
+    if (contact && fingers == 3u) {
+        if (!cfg->enable_three_press && !cfg->enable_three_flick) {
+            /* Vendor mode owns every 3-finger contact; legacy keeps its old
+             * 3-finger scroll when no gesture is enabled. */
+            return cfg->three_finger_no_scroll ? 1u : 0u;
+        }
         if (!st->gesture_active) {
             if (st->three_press_fired) return 1u; /* after press: never scroll */
             st->gesture_active = 1u;
@@ -365,28 +447,23 @@ static uint32_t core_gestures(alps_core_state_t *st,
             emit(user, &ev);
             st->three_press_down = 1u;
             st->three_press_fired = 1u;
-            return 1u;
+            st->touch_moved = 1u; /* a fired press never also taps */
         }
-        /* Suppress 3-finger scroll while a press or flick is forming; let a
-         * short stationary 3-finger contact reach the normal tap path. */
-        return (sx > move_max || sy > move_max || st->three_press_down) ? 1u : 0u;
+        return 1u;
     }
 
     if (st->gesture_active && st->gesture_fingers >= 3u && !contact) {
         uint32_t suppress_tap = 0u;
         if (st->three_press_down) {
-            alps_core_event_t ev;
-            ev.kind = ALPS_CORE_EVT_BUTTON;
-            ev.button_flags = ALPS_EVT_MIDDLE_UP;
-            ev.dx = ev.dy = ev.data = 0;
-            emit(user, &ev);
-            st->three_press_down = 0u;
-            st->three_press_lockout_ticks = now_ticks + 400u * TICKS_PER_MS;
+            (void)end_three_gesture(st, emit, user, now_ticks);
             suppress_tap = 1u;
-        } else if (!st->palm_active && cfg->enable_three_flick &&
+        } else if (cfg->enable_three_flick &&
                    now_ticks - st->gesture_start_ticks <= flick_ms) {
-            int32_t dx = x - st->gesture_start_x;
-            int32_t dy = y - st->gesture_start_y;
+            /* The lift packet itself reports x = y = 0, so measure the swipe
+             * to the last contact position (prev_x/prev_y, not yet updated
+             * for this packet). */
+            int32_t dx = st->prev_x - st->gesture_start_x;
+            int32_t dy = st->prev_y - st->gesture_start_y;
             uint32_t ax = abs_i32(dx), ay = abs_i32(dy);
             uint32_t min = (ax > ay) ? ay : ax;
             uint32_t maj = (ax > ay) ? ax : ay;
@@ -407,9 +484,11 @@ static uint32_t core_gestures(alps_core_state_t *st,
         }
         st->gesture_active = 0u;
         st->gesture_fingers = 0;
-        st->three_press_fired = 0u;
         if (suppress_tap) st->touch_moved = 1u;
     }
+    /* Every lift re-arms the press, also when the fingers left one by one and
+     * the gesture had already ended before the lift. */
+    if (!contact) st->three_press_fired = 0u;
     return 0u;
 }
 
@@ -425,7 +504,7 @@ static void process_packet_impl(alps_core_state_t *st,
     uint8_t buttons, changed;
     uint16_t button_flags = 0;
     uint32_t effective_fingers, contact, tap_pending = 0, tap_fingers = 0;
-    uint32_t palm_before_lift;
+    uint32_t palm_before_lift, gesture_consumed, hold_pointer;
     uint64_t tap_time_ticks, tap_lockout_ticks;
     int32_t x, y, z;
 
@@ -445,22 +524,46 @@ static void process_packet_impl(alps_core_state_t *st,
     emit_button(emit, user, button_flags);
     button_flags = 0;
 
-    /* Light contact: vendor pressure scale is (p5 & 0x3f) * 2, so a
-     * min_contact_z threshold suppresses palm/light contact before it can
-     * start a tap or move the pointer. z == 0 is a finger lift. */
-    contact = (z != 0 &&
-               (cfg->min_contact_z == 0u || (uint32_t)z >= cfg->min_contact_z))
-              ? 1u : 0u;
-    palm_before_lift = st->palm_active;
-    if (core_gestures(st, cfg, x, y, z, contact, fingers, x_map, y_map,
-                      now_ticks, emit, user)) {
-        goto done;
+    /* Review B1: z == 0 with x and y set is a glitch, not a lift (real lifts
+     * report x = y = z = 0). It can last for many packets while the finger map
+     * shows the fingers still on the pad. Physical buttons were handled above
+     * and still cancel the contact's tap, as does a moving finger map; nothing
+     * else changes, and prev_x/prev_y keep their last real position. */
+    if (z == 0 && x != 0 && y != 0) {
+        if (st->touch_active && buttons != 0u) st->touch_button_seen = 1u;
+        if (st->touch_active) track_tap_map(st, x_map, y_map);
+        /* A held 3-finger press ends when the finger count changes, as it does
+         * with pressure. Only the button is released; the contact goes on. */
+        if (st->three_press_down && fingers != 3u)
+            (void)end_three_gesture(st, emit, user, now_ticks);
+        st->prev_buttons = buttons;
+        return;
     }
+
+    /* Contact with pressure hysteresis (review B4): a contact starts at
+     * z >= min_contact_z, continues while z >= min_contact_z/2, and ends at
+     * z == 0. The vendor pressure scale is (p5 & 0x3f) * 2. */
+    if (z == 0) {
+        contact = 0u;
+    } else if (cfg->min_contact_z == 0u) {
+        contact = 1u;
+    } else if (st->contact_latched) {
+        contact = ((uint32_t)z >= cfg->min_contact_z / 2u) ? 1u : 0u;
+    } else {
+        contact = ((uint32_t)z >= cfg->min_contact_z) ? 1u : 0u;
+    }
+    st->contact_latched = contact;
+
+    palm_before_lift = st->palm_active;
+    gesture_consumed = core_gestures(st, cfg, x, y, z, contact, fingers,
+                                     x_map, y_map, now_ticks, emit, user);
 
     effective_fingers = (fingers >= 2u) ? fingers : 1u;
     tap_time_ticks = (uint64_t)(cfg->tap_time_ms ? cfg->tap_time_ms : 250u) * TICKS_PER_MS;
     tap_lockout_ticks = (uint64_t)(cfg->tap_lockout_ms ? cfg->tap_lockout_ms : 60u) * TICKS_PER_MS;
 
+    /* Touch tracking runs for every packet, including gesture-consumed ones
+     * (review B6): the 4-finger and palm rules depend on the whole contact. */
     if (contact) {
         if (!st->touch_active) {
             st->touch_active = 1u;
@@ -472,6 +575,10 @@ static void process_packet_impl(alps_core_state_t *st,
             st->touch_moved = 0u;
             st->touch_expired = 0u;
             st->touch_button_seen = (buttons != 0u) ? 1u : 0u;
+            st->touch_x_map = 0u;
+            st->touch_y_map = 0u;
+            st->touch_x_shift = 0;
+            st->touch_y_shift = 0;
         } else {
             uint32_t move_max = cfg->tap_move_max ? cfg->tap_move_max : 30u;
             if (effective_fingers > st->touch_max_fingers)
@@ -483,6 +590,9 @@ static void process_packet_impl(alps_core_state_t *st,
             if (now_ticks - st->touch_start_ticks > tap_time_ticks)
                 st->touch_expired = 1u;
         }
+        track_tap_map(st, x_map, y_map);
+        /* A palm anywhere in this contact cancels its tap. */
+        if (st->palm_active) st->touch_moved = 1u;
     } else if (st->touch_active) {
         if (now_ticks - st->touch_start_ticks > tap_time_ticks)
             st->touch_expired = 1u;
@@ -499,9 +609,28 @@ static void process_packet_impl(alps_core_state_t *st,
         st->touch_active = 0u;
     }
 
-    if (fingers >= 2u && contact) {
-        int32_t dx, dy_up, step;
+    /* Vendor mode: a contact that reached 3 fingers never moves the pointer
+     * or scrolls until lift, even after dropping to 2 or 1 fingers. Palm and
+     * gesture-consumed packets are held the same way. */
+    hold_pointer = gesture_consumed ||
+                   (contact && st->palm_active) ||
+                   (contact && cfg->three_finger_no_scroll &&
+                    st->touch_max_fingers >= 3u);
+
+    if (contact && hold_pointer) {
+        /* Nothing moves; forget the position so resuming cannot jump. */
+        st->position_valid = 0u;
+        st->move_accum_x = 0;
+        st->move_accum_y = 0;
+        st->scroll_active = 0u;
+        st->scroll_accum_x = 0;
+        st->scroll_accum_y = 0;
+        emit_button(emit, user, button_flags);
+        button_flags = 0;
+    } else if (fingers >= 2u && contact) {
+        int32_t dx, dy_up, ax, ay_up;
         int32_t wheel_y = 0, wheel_x = 0;
+        uint32_t cell_v, cell_h;
 
         /* No cursor resync jump when dropping back to one finger. */
         st->position_valid = 0u;
@@ -537,38 +666,46 @@ static void process_packet_impl(alps_core_state_t *st,
             emit_button(emit, user, button_flags);
             button_flags = 0;
         } else {
+            /* Deltas since the last packet, and distance from the anchor. Up
+             * is positive for the vertical axis; natural scrolling flips the
+             * sign of both. */
             dx = x - st->scroll_last_x;
             dy_up = st->scroll_last_y - y;
-            step = (cfg->scroll_step != 0u) ? (int32_t)cfg->scroll_step : 80;
-            if (cfg->scroll_flags & 1u) dy_up = -dy_up;
-            if (cfg->scroll_flags & 2u) dx = -dx;
+            ax = x - st->scroll_anchor_x;
+            ay_up = st->scroll_anchor_y - y;
+            if (cfg->scroll_flags & 1u) { dy_up = -dy_up; ay_up = -ay_up; }
+            if (cfg->scroll_flags & 2u) { dx = -dx; ax = -ax; }
+
+            st->scroll_last_x = x;
+            st->scroll_last_y = y;
 
             if (cfg->scroll_decide_threshold || cfg->scroll_cancel_angle_deg) {
-                int32_t ax = x - st->scroll_anchor_x;
-                int32_t ay = y - st->scroll_anchor_y;
                 uint32_t dec = cfg->scroll_decide_threshold ? cfg->scroll_decide_threshold : 35u;
                 uint32_t ang = cfg->scroll_cancel_angle_deg ? cfg->scroll_cancel_angle_deg : 30u;
                 if (st->scroll_axis == 0) {
-                    if (abs_i32(ax) >= dec || abs_i32(ay) >= dec) {
-                        uint32_t maj = abs_i32(ax) > abs_i32(ay) ? abs_i32(ax) : abs_i32(ay);
-                        uint32_t min = abs_i32(ax) > abs_i32(ay) ? abs_i32(ay) : abs_i32(ax);
+                    uint32_t aax = abs_i32(ax);
+                    uint32_t aay = abs_i32(ay_up);
+                    if (aax >= dec || aay >= dec) {
+                        uint32_t maj = (aax > aay) ? aax : aay;
+                        uint32_t min = (aax > aay) ? aay : aax;
                         /* tan(30 deg) ~= 0.577 -> reject when minor * 100 > major * 58 */
                         uint32_t tan100 = (ang >= 45u) ? 100u :
                                           (ang >= 30u) ? 58u :
                                           (ang >= 20u) ? 36u : 18u;
                         if (maj > 0u && min * 100u <= maj * tan100) {
-                            st->scroll_axis = (abs_i32(ax) > abs_i32(ay)) ? 2 : 1;
+                            st->scroll_axis = (aax > aay) ? 2 : 1;
+                            /* Review B2: the decision packet counts the whole
+                             * distance from the anchor, so the first counts
+                             * of a scroll are not lost. */
+                            dx = ax;
+                            dy_up = ay_up;
                         } else {
                             /* Diagonal drift: keep waiting for a clear axis. */
-                            st->scroll_last_x = x;
-                            st->scroll_last_y = y;
                             emit_button(emit, user, button_flags);
                             button_flags = 0;
                             goto done;
                         }
                     } else {
-                        st->scroll_last_x = x;
-                        st->scroll_last_y = y;
                         emit_button(emit, user, button_flags);
                         button_flags = 0;
                         goto done;
@@ -578,23 +715,24 @@ static void process_packet_impl(alps_core_state_t *st,
                 else if (st->scroll_axis == 2) dy_up = 0;
             }
 
-            st->scroll_last_x = x;
-            st->scroll_last_y = y;
+            /* Review B2: accumulate deltas and emit whole cells, truncated
+             * toward zero, keeping the remainder. A resting finger adds
+             * nothing, so scrolling cannot run on after the finger stops. */
             if (cfg->scroll_cell_v || cfg->scroll_cell_h) {
-                uint32_t cv = cfg->scroll_cell_v ? cfg->scroll_cell_v : 75u;
-                uint32_t ch = cfg->scroll_cell_h ? cfg->scroll_cell_h : 100u;
-                wheel_y = -cell_notches(st->scroll_anchor_y, y, cv);
-                wheel_x = cell_notches(st->scroll_anchor_x, x, ch);
-                if (st->scroll_axis == 1) wheel_x = 0;
-                else if (st->scroll_axis == 2) wheel_y = 0;
+                cell_v = cfg->scroll_cell_v ? cfg->scroll_cell_v : 75u;
+                cell_h = cfg->scroll_cell_h ? cfg->scroll_cell_h : 100u;
             } else {
-                st->scroll_accum_y += dy_up;
-                st->scroll_accum_x += dx;
-                while (st->scroll_accum_y >= step) { wheel_y++; st->scroll_accum_y -= step; }
-                while (st->scroll_accum_y <= -step) { wheel_y--; st->scroll_accum_y += step; }
-                while (st->scroll_accum_x >= step) { wheel_x++; st->scroll_accum_x -= step; }
-                while (st->scroll_accum_x <= -step) { wheel_x--; st->scroll_accum_x += step; }
+                cell_v = cell_h = (cfg->scroll_step != 0u) ? cfg->scroll_step : 80u;
             }
+            st->scroll_accum_y += dy_up;
+            st->scroll_accum_x += dx;
+            wheel_y = st->scroll_accum_y / (int32_t)cell_v;
+            st->scroll_accum_y -= wheel_y * (int32_t)cell_v;
+            wheel_x = st->scroll_accum_x / (int32_t)cell_h;
+            st->scroll_accum_x -= wheel_x * (int32_t)cell_h;
+            if (st->scroll_axis == 1) wheel_x = 0;
+            else if (st->scroll_axis == 2) wheel_y = 0;
+
             if (wheel_y != 0) {
                 emit_wheel(emit, user, 0, wheel_y, button_flags);
                 st->wheel_events++;

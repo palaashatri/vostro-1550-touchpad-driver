@@ -82,6 +82,12 @@ typedef struct {
     uint32_t flick_min_move;        /* raw counts to arm a 3-finger flick */
     uint32_t flick_max_ms;          /* max contact duration for a flick */
     uint32_t pinch_threshold;       /* bitmap units per zoom step */
+
+    /* Vendor mode (set by alps_core_config_vendor_defaults): a contact that
+     * reached 3 fingers never moves the pointer or scrolls until lift, and
+     * 3-finger contacts are always consumed by the gesture code. Legacy
+     * (config_init) keeps its previous 3-finger scroll behaviour. */
+    uint32_t three_finger_no_scroll;
 } alps_core_config_t;
 
 typedef struct {
@@ -102,7 +108,12 @@ typedef struct {
     uint32_t touch_expired;
     uint32_t touch_button_seen;
     uint32_t touch_tap_blocked;
+    uint32_t touch_x_map;       /* last finger map of this contact, 0 = none yet */
+    uint32_t touch_y_map;
+    int32_t touch_x_shift;      /* cells the whole map moved during this contact */
+    int32_t touch_y_shift;
     uint64_t tap_lockout_ticks;
+    uint32_t contact_latched;   /* pressure hysteresis: contact continues while z >= min/2 */
 
     uint32_t finger_count;
     uint32_t scroll_active;

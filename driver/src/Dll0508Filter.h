@@ -31,6 +31,7 @@
 
 #include "../shared/alps_decoder.h"
 #include "../shared/alps_core.h"
+#include "../shared/capture_ring.h"
 
 /* Set to 1 only with a probed protocol; see docs/ARCHITECTURE.md. */
 #ifndef DLL0508_ENABLE_TRANSFORM
@@ -219,14 +220,31 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     BOOLEAN ProbeArmed;
 #endif
 
-/* Opt-in vendor-aligned tap/scroll/pointer parity knobs
- * (docs/REA-VENDOR-RE.md 6.0/6.5). Off by default until M1 recordings
- * confirm the thresholds on hardware; vendor decoding of this pad's
- * 6-byte packets is always enabled when its signature is probed. */
+/* Vendor-aligned tap/scroll/pointer parity knobs (docs/REA-VENDOR-RE.md
+ * 6.0/6.5). The code is compiled in by DLL0508_ENABLE_VENDOR_PARITY, but
+ * it is switched on at run time only by the registry value VendorParity=1.
+ * Every switch below defaults to 0 (off) when its value is absent, because
+ * the vendor tuning has not yet been compared with Dell's real output.
+ * Vendor decoding of this pad's 6-byte packets is separate: it follows the
+ * probed E7/EC signature. */
 #ifndef DLL0508_ENABLE_VENDOR_PARITY
 #define DLL0508_ENABLE_VENDOR_PARITY 1
 #endif
 #define DLL0508_VENDOR_PARITY_VALUE L"VendorParity"
+#define DLL0508_ENABLE_THREE_PRESS_VALUE L"EnableThreePress"
+#define DLL0508_ENABLE_THREE_FLICK_VALUE L"EnableThreeFlick"
+#define DLL0508_ENABLE_PINCH_VALUE L"EnablePinch"
+
+#define DLL0508_DEFAULT_VENDOR_PARITY 0L
+#define DLL0508_DEFAULT_ENABLE_THREE_PRESS 0L
+#define DLL0508_DEFAULT_ENABLE_THREE_FLICK 0L
+#define DLL0508_DEFAULT_ENABLE_PINCH 0L
+
+/* Vendor cell sizes and tap travel, scaled by the user's ScrollStep and
+ * TapMoveMax sliders: cell = VENDOR * slider / DEFAULT (80 and 30 above). */
+#define DLL0508_VENDOR_CELL_V 75u
+#define DLL0508_VENDOR_CELL_H 100u
+#define DLL0508_VENDOR_TAP_MOVE_MAX 120u
 
 #if DLL0508_ENABLE_TRANSFORM
     /* Portable decision state (driver/shared/alps_core.c). */
@@ -249,6 +267,13 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     volatile LONG TapMoveMax;   /* max raw counts of travel still counted as tap */
     volatile LONG TapTimeMs;    /* max contact duration still counted as tap */
     volatile LONG TapEnabled;   /* 1-finger tap left, 2-finger right, 3-finger middle */
+
+    /* Vendor-parity switches (ApplyTuning reads them at PASSIVE_LEVEL; the
+     * ISR path only reads these fields). 0 = off, the default. */
+    volatile LONG VendorParity;
+    volatile LONG EnableThreePress;
+    volatile LONG EnableThreeFlick;
+    volatile LONG EnablePinch;
 
     UCHAR Packet[6];
     ULONG PacketLen;

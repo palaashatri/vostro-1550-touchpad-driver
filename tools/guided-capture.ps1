@@ -27,6 +27,9 @@ public static class CapDev {
         IntPtr outBuf, uint outLen, out uint ret, IntPtr ovl);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr h);
+    // Same clock as the driver's KeQueryInterruptTime timestamps.
+    [DllImport("kernelbase.dll")]
+    public static extern void QueryInterruptTime(out ulong ticks);
     public const uint GENERIC_READ = 0x80000000;
     public const uint OPEN_EXISTING = 3;
     public const uint IOCTL_READ = 0x00226008;
@@ -78,16 +81,29 @@ $drain = [uint32]0
     $buf, [uint32]($entrySize * 4096), [ref]$drain, [IntPtr]::Zero)
 
 $fs = [System.IO.File]::Create($Output)
+$startTicks = [uint64]0
+[CapDev]::QueryInterruptTime([ref]$startTicks)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $total = 0L
 $segment = -1
-$log = @("GUIDED_CAPTURE_START $(Get-Date -Format o) -> $Output")
+$readFailed = $false
+$segmentStarts = New-Object System.Collections.Generic.List[double]
+# Pad bytes 9..12 of each record hold the driver's cumulative lost-byte count
+# (little-endian uint32). The baseline comes from the drain, so bytes lost
+# before the first saved read are counted too. An empty drain gives none.
+$baseLost = $null
+if ($drain -ge $entrySize) {
+    $baseLost = [uint32]([Runtime.InteropServices.Marshal]::ReadInt32($buf, [int]$drain - $entrySize + 9) -band 0xFFFFFFFFL)
+}
+$lastLost = if ($null -ne $baseLost) { $baseLost } else { [uint32]0 }
+$log = @("GUIDED_CAPTURE_START $(Get-Date -Format o) -> $(Split-Path $Output -Leaf)")
 try {
     while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds) {
         $elapsed = $sw.Elapsed.TotalSeconds
         $seg = [Math]::Min([int][Math]::Floor($elapsed / 15), 5)
         if ($seg -ne $segment) {
             $segment = $seg
+            $segmentStarts.Add([math]::Round($elapsed, 2))
             $label.Text = $cues[$seg] + "   [$( [int]$elapsed )s / ${DurationSeconds}s]"
             $log += ("SEG {0} @ {1:F1}s: {2}" -f ($seg + 1), $elapsed, $cues[$seg])
         }
@@ -96,6 +112,7 @@ try {
             $buf, [uint32]($entrySize * 4096), [ref]$ret, [IntPtr]::Zero)
         if (-not $ok) {
             $log += "ERROR DeviceIoControl $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+            $readFailed = $true
             break
         }
         $n = [int]($ret / $entrySize)
@@ -104,6 +121,7 @@ try {
             [Runtime.InteropServices.Marshal]::Copy($buf, $bytes, 0, $bytes.Length)
             $fs.Write($bytes, 0, $bytes.Length)
             $total += $n
+            $lastLost = [BitConverter]::ToUInt32($bytes, ($n - 1) * $entrySize + 9)
         }
         [System.Windows.Forms.Application]::DoEvents()
         if ($n -eq 0) { Start-Sleep -Milliseconds 20 }
@@ -118,13 +136,31 @@ try {
     $form.Close()
 }
 
-$log += "SAVED $total records in $($sw.Elapsed.TotalSeconds.ToString('F1'))s"
+# Without a baseline only a counter still at 0 proves that nothing was lost.
+$lostBytes = $null
+if ($readFailed) { Write-Host 'WARNING: a read failed, so the recording stopped early.' }
+elseif ($null -ne $baseLost) { $lostBytes = [int64]$lastLost - [int64]$baseLost }
+elseif ($total -gt 0 -and $lastLost -eq 0) { $lostBytes = 0L }
+if ($null -eq $lostBytes) {
+    Write-Host 'WARNING: lost bytes unknown (a read failed, or there was no reading before the start); do not assume it is complete.'
+} elseif ($lostBytes -gt 0) {
+    Write-Host "WARNING: driver reports $lostBytes bytes lost during this recording; do not use it as complete."
+} else {
+    Write-Host "Lost bytes during recording: $lostBytes"
+}
+
+$log += "SAVED $total records in $($sw.Elapsed.TotalSeconds.ToString('F1'))s, lost_bytes=$(if ($null -eq $lostBytes) { 'unknown' } else { $lostBytes })"
 $log | Set-Content $logPath -Encoding UTF8
 [ordered]@{
-    output = $Output
+    output = [System.IO.Path]::GetFileName($Output)
     records = $total
     duration_s = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+    complete = -not $readFailed
+    lost_bytes = $lostBytes
+    # Cue times count from start_ticks, not from the first touch.
+    start_ticks = $startTicks
+    segment_starts_s = @($segmentStarts)
     cues = $cues
-    record_format = 'uint64 ticks (100ns), uint8 byte, 7 pad bytes'
+    record_format = 'uint64 ticks (100ns), uint8 byte, 7 pad bytes; pad[0..3] = cumulative lost bytes (LE uint32)'
     note = 'Live M1 gesture capture; no keystrokes logged.'
 } | ConvertTo-Json | Set-Content $manifestPath -Encoding UTF8
