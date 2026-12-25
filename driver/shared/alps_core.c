@@ -103,6 +103,10 @@ void alps_core_state_init(alps_core_state_t *st)
     st->touch_expired = 0;
     st->touch_button_seen = 0;
     st->touch_tap_blocked = 0;
+    st->touch_x_map = 0;
+    st->touch_y_map = 0;
+    st->touch_x_shift = 0;
+    st->touch_y_shift = 0;
     st->tap_lockout_ticks = 0;
     st->contact_latched = 0;
     st->finger_count = 0;
@@ -242,6 +246,43 @@ static int32_t map_span(uint32_t map)
         }
     }
     return (lo < 0) ? 0 : (hi - lo);
+}
+
+/* Cells the whole finger map moved between two packets: both edges must move
+ * the same way. A finger that lands late or lifts early moves only one edge,
+ * so it counts as 0. */
+static int32_t map_shift(uint32_t from, uint32_t to)
+{
+    int32_t lo_from = -1, hi_from = -1, lo_to = -1, hi_to = -1, lo, hi, i;
+    for (i = 0; i < 16; i++) {
+        if (from & (1u << i)) {
+            if (lo_from < 0) lo_from = i;
+            hi_from = i;
+        }
+        if (to & (1u << i)) {
+            if (lo_to < 0) lo_to = i;
+            hi_to = i;
+        }
+    }
+    if (lo_from < 0 || lo_to < 0) return 0;
+    lo = lo_to - lo_from;
+    hi = hi_to - hi_from;
+    if (lo > 0 && hi > 0) return (lo < hi) ? lo : hi;
+    if (lo < 0 && hi < 0) return (lo > hi) ? lo : hi;
+    return 0;
+}
+
+/* A contact whose finger map moved two cells is a swipe, not a tap. During a
+ * fast swipe the pad can report z = 0 and repeat the last x and y, so the map
+ * is then the only sign of movement. */
+static void track_tap_map(alps_core_state_t *st, uint32_t x_map, uint32_t y_map)
+{
+    st->touch_x_shift += map_shift(st->touch_x_map, x_map);
+    st->touch_y_shift += map_shift(st->touch_y_map, y_map);
+    if (x_map) st->touch_x_map = x_map;
+    if (y_map) st->touch_y_map = y_map;
+    if (abs_i32(st->touch_x_shift) >= 2u || abs_i32(st->touch_y_shift) >= 2u)
+        st->touch_moved = 1u;
 }
 
 static void emit_zoom(alps_core_emit_fn emit, void *user, int32_t steps)
@@ -484,11 +525,13 @@ static void process_packet_impl(alps_core_state_t *st,
     button_flags = 0;
 
     /* Review B1: z == 0 with x and y set is a glitch, not a lift (real lifts
-     * report x = y = z = 0). Physical buttons were handled above and still
-     * cancel the contact's tap; nothing else changes, and prev_x/prev_y keep
-     * their last real position. */
+     * report x = y = z = 0). It can last for many packets while the finger map
+     * shows the fingers still on the pad. Physical buttons were handled above
+     * and still cancel the contact's tap, as does a moving finger map; nothing
+     * else changes, and prev_x/prev_y keep their last real position. */
     if (z == 0 && x != 0 && y != 0) {
         if (st->touch_active && buttons != 0u) st->touch_button_seen = 1u;
+        if (st->touch_active) track_tap_map(st, x_map, y_map);
         st->prev_buttons = buttons;
         return;
     }
@@ -528,6 +571,10 @@ static void process_packet_impl(alps_core_state_t *st,
             st->touch_moved = 0u;
             st->touch_expired = 0u;
             st->touch_button_seen = (buttons != 0u) ? 1u : 0u;
+            st->touch_x_map = 0u;
+            st->touch_y_map = 0u;
+            st->touch_x_shift = 0;
+            st->touch_y_shift = 0;
         } else {
             uint32_t move_max = cfg->tap_move_max ? cfg->tap_move_max : 30u;
             if (effective_fingers > st->touch_max_fingers)
@@ -539,6 +586,7 @@ static void process_packet_impl(alps_core_state_t *st,
             if (now_ticks - st->touch_start_ticks > tap_time_ticks)
                 st->touch_expired = 1u;
         }
+        track_tap_map(st, x_map, y_map);
         /* A palm anywhere in this contact cancels its tap. */
         if (st->palm_active) st->touch_moved = 1u;
     } else if (st->touch_active) {

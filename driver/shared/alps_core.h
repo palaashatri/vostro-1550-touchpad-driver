@@ -108,6 +108,10 @@ typedef struct {
     uint32_t touch_expired;
     uint32_t touch_button_seen;
     uint32_t touch_tap_blocked;
+    uint32_t touch_x_map;       /* last finger map of this contact, 0 = none yet */
+    uint32_t touch_y_map;
+    int32_t touch_x_shift;      /* cells the whole map moved during this contact */
+    int32_t touch_y_shift;
     uint64_t tap_lockout_ticks;
     uint32_t contact_latched;   /* pressure hysteresis: contact continues while z >= min/2 */
 

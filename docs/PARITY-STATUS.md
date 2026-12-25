@@ -6,19 +6,18 @@ may say things that are no longer true.
 
 ## Summary
 - The pointer, tap and scroll logic is in portable C99 (`driver/shared/alps_core.c`)
-  and is tested off the driver, with 99 + 55 + 4 + 9 checks passing (see below).
+  and is tested off the driver, with 107 + 55 + 4 + 9 checks passing (see below).
 - Vendor-style tuning and the three gestures are **off by default**. They run
   only when you turn them on (see "How to turn things on").
 - **Dell's own mouse output has never been recorded**, so nothing is yet
   proven to be "within 10% of Dell". Comparison needs a side-by-side recording
   with `tools/record-mouse-output.ps1`, which has been written but not run.
-- The driver changes in this round have **not been built with the real WDK
-  compiler and have not run on hardware**. A local clang syntax check against
-  the WDK headers (with stand-ins for the missing SDK headers) found no errors
-  in all four build variants. CI has to do the real build.
-- The **installed capture build has a kernel buffer overflow** (a full 4096-record
-  read writes past the record buffer). Do not read `\\.\Dll0508Capture` with it
-  again. Replace it with a build from this code before the next recording.
+- CI built all four driver variants with the real WDK compiler at `8d467d1`
+  (runs `51779686352` and `51779689334`), and the tests passed there.
+- **Only the capture variant has run on hardware.** It replaced the faulty one,
+  loaded after a restart, and recorded 30 s (15,528 bytes, 2,588 whole packets,
+  0 lost). Dell's driver still controls the pad; the gesture driver from this
+  round has not run on it.
 
 ## What is done
 - **Portable core** (`driver/shared/alps_core.c`, `alps_core.h`): pointer
@@ -26,10 +25,14 @@ may say things that are no longer true.
   scrolling in both line and cell mode, and the 3-finger press, 3-finger flick
   and 2-finger pinch gestures. Palm rejection latches after a sustained wide
   contact until the fingers lift.
-- **Glitch and lift handling**: a packet with z=0 but nonzero x/y is treated
-  as a glitch (buttons pass through, nothing else changes). Real lifts report
-  x=y=z=0, which the old code did not expect; the flick measurement now uses the
-  last contact position for this reason.
+- **Glitch and lift handling**: a packet with z=0 but nonzero x/y is not a
+  lift; real lifts report x=y=z=0. In both recordings the finger map still shows
+  fingers during long z=0 runs (a resting palm and fast swipes), and every lift
+  reached x=y=z=0 within 51 ms of the map emptying. Do not turn these runs into
+  lifts after a time limit: that was tried at 15, 25 and 45 ms and raised the
+  clicks in the two-finger segment from 4 to between 17 and 25.
+- **Swipes seen only in the finger map**: x and y stand still during such a run,
+  so a contact whose map moves two cells no longer counts as a tap.
 - **Driver front-end** (`driver/src/Dll0508Filter.c`): registry reads moved out
   of the interrupt path. Settings are read at PASSIVE level into context fields
   and only those fields are read from the interrupt path. Vendor cell sizes and
@@ -46,7 +49,8 @@ may say things that are no longer true.
   fail on objective bounds only.
 - **Capture tools**: `tools/capture-pad.ps1` and `tools/guided-capture.ps1`
   report the lost-byte count and save it in the manifest; the guided run also
-  saves the segment start times. Neither has been run since these changes.
+  saves the segment start times. `capture-pad.ps1` has been run with the new
+  capture driver; `guided-capture.ps1` has not been run since these changes.
 - **Mouse-output recorder** (`tools/record-mouse-output.ps1`): records Windows'
   mouse events with a low-level mouse hook. It records no keyboard input and no
   window or process names. Only its syntax and its C# part were checked; the
@@ -74,8 +78,8 @@ Each gesture is turned on by its own value, so you can test them one at a time.
   a side-by-side comparison first.
 - Whether the gestures behave as intended on real touches. Their thresholds
   come from the replay file and from vendor documentation, not from measurement.
-- Whether the driver changes in this round work on the laptop. They have only
-  had a syntax check.
+- Whether the gesture driver from this round works on the laptop. It has been
+  built and tested off the pad only.
 - Two-finger and three-finger taps. The current recording has no clean example
   of either (see "Replay results").
 - Three-finger flicks when the fingers lift one at a time: the flick is
@@ -91,17 +95,18 @@ Each gesture is turned on by its own value, so you can test them one at a time.
   apparently done as double and triple taps. All 37 now come out as left
   clicks with vendor tuning, and 27 with the default tuning.
 - Two-finger segment (37.5 to 52.5 s), meant to hold swipes and scrolling and
-  no clicks: 3 right and 1 middle click with vendor tuning, 1 right and 1
-  middle with the default. If those touches were swipes, these are wrong
-  clicks, above the plan's limit of 1 in 50.
+  no clicks: 2 right and 1 middle click with vendor tuning, 1 middle with the
+  default. The click at 44.4 s was a swipe and is gone. The other three (47.0,
+  50.7 and 51.0 s) are touches of 25 to 80 ms that this recording cannot tell
+  from taps.
 - Earlier per-segment numbers in this file ("19 to 26 clicks", "16 to 0 phantom
   clicks", "198 wheel events") were withdrawn. They used the wrong segment
   boundaries and did not count right clicks. Do not use them.
 
 ## Known issues
-- **Installed capture build** (`Dll0508Capture.sys`): an out-of-range write in
-  the IOCTL path (record pad byte 7) overflows the output buffer on a full read.
-  Replace it with a build from this code before the next recording.
+- **Capture builds from before this round** overflow the output buffer on a full
+  read (record pad byte 7). The installed one was replaced on 2026-12-25; do not
+  reinstall an older build or the kept `Dll0508Capture.sys.old-*` file.
 - Pinch zoom is not sent at all (see above).
 - With `VendorParity` on, 2-finger scrolling may also run during a pinch.
   Uncertain; needs hardware checking.
@@ -109,9 +114,12 @@ Each gesture is turned on by its own value, so you can test them one at a time.
   scrolling happens only on the paired bitmap packets. Recorded numbers from
   before this change are not comparable with the new harness.
 
-## Installed state (from the 2026-12-25 install; still true)
-- Restore points #43 and #44 exist. `ApfiltrService` rollback is available with
-  `tools/rollback-capture-check.ps1` (reboot afterwards).
+## Installed state (2026-12-25, after the capture driver was replaced)
+- `Dll0508Capture.sys` is the capture variant from CI run `51779686352`, signed
+  locally. Restore point #45 was made just before.
+- Restore points #43 and #44 are from the earlier install. `ApfiltrService`
+  rollback is available with `tools/rollback-capture-check.ps1` (reboot
+  afterwards).
 - Test signing is on (`bcdedit /set testsigning on`). Turn it off again when
   finished with test-signed drivers.
 - `Dll0508Capture` is installed below `ApfiltrService`:
@@ -129,11 +137,11 @@ Run `51744577001` on `main` (an older commit, not this round) was green: the
 driver builds, the decoder tests (55 checks) and the portable core and replay
 tests (34 and 4 checks at that time) passed, with `/WX` and clang
 `-Werror` syntax checks. This round's test counts above are from local zig
-builds; the workflow has not run on this commit.
+builds. CI for `8d467d1` was green too; it predates the finger-map tap rule.
 
 ## Still needs the owner
 - 20 consecutive sleep/resume cycles on hardware.
-- Installing builds from this code (after the capture build is replaced).
+- Trying the gesture driver from this code in place of Dell's.
 - New recordings: Dell's own mouse output (with `record-mouse-output.ps1`) and
   a new gesture capture with the fixed capture build. Tap with two and three
   fingers together this time, not twice or three times with one finger.

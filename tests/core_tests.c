@@ -461,6 +461,51 @@ int main(void)
             }
         }
 
+        /* ---- The finger map decides about taps while z=0 hides movement. ---- */
+        for (mode = 0; mode < 2; mode++) {
+            if (mode == 0) alps_core_config_init(&cfg);
+            else alps_core_config_vendor_defaults(&cfg);
+
+            /* Recorded at 44.3 s: a fast 2-finger swipe, x and y stand still. */
+            alps_core_state_init(&st);
+            out.count = 0;
+            feed_pair(&st, &cfg, &out, 1143, 560, 106, 2, 0x0980, 0x00e0, t0);
+            feed_pair(&st, &cfg, &out, 1143, 560, 0, 2, 0x0980, 0x0070, t0 + MS(10));
+            feed_pair(&st, &cfg, &out, 1143, 560, 0, 2, 0x0900, 0x0038, t0 + MS(35));
+            feed_pair(&st, &cfg, &out, 1143, 560, 0, 1, 0x0000, 0x001e, t0 + MS(61));
+            feed(&st, &cfg, &out, 0, 0, 0, 0, 0, t0 + MS(112));
+            CHECK(count_events(&out, ALPS_CORE_EVT_BUTTON, 0) == 0,
+                  "a swipe seen only in the finger map does not click");
+
+            /* The next contact starts with a fresh map. */
+            out.count = 0;
+            feed_pair(&st, &cfg, &out, 900, 300, 80, 2, 0x0048, 0x0700, t0 + MS(400));
+            feed(&st, &cfg, &out, 0, 0, 0, 0, 0, t0 + MS(450));
+            CHECK(count_events(&out, ALPS_CORE_EVT_BUTTON,
+                               ALPS_EVT_RIGHT_DOWN | ALPS_EVT_RIGHT_UP) == 1,
+                  "a 2-finger tap elsewhere after a swipe still clicks");
+
+            /* Staggered 3-finger tap: one map edge moves at a time. */
+            alps_core_state_init(&st);
+            out.count = 0;
+            feed_pair(&st, &cfg, &out, 800, 500, 80, 2, 0x0240, 0x00e0, t0);
+            feed_pair(&st, &cfg, &out, 800, 500, 80, 3, 0x2240, 0x00e0, t0 + MS(20));
+            feed_pair(&st, &cfg, &out, 800, 500, 0, 2, 0x2200, 0x00e0, t0 + MS(40));
+            feed(&st, &cfg, &out, 0, 0, 0, 0, 0, t0 + MS(60));
+            CHECK(count_events(&out, ALPS_CORE_EVT_BUTTON,
+                               ALPS_EVT_MIDDLE_DOWN | ALPS_EVT_MIDDLE_UP) == 1,
+                  "a staggered 3-finger tap still clicks");
+
+            /* Recorded palm: 200 ms of z=0 with an unchanged map is contact. */
+            alps_core_state_init(&st);
+            out.count = 0;
+            feed_pair(&st, &cfg, &out, 224, 436, 124, 4, 0x2226, 0x03e6, t0);
+            for (i = 1; i <= 10; i++)
+                feed_pair(&st, &cfg, &out, 224, 436, 0, 4, 0x2226, 0x03e6, t0 + MS(20 * i));
+            CHECK(st.touch_active == 1 && out.count == 0,
+                  "a long z=0 run with fingers in the map is not a lift");
+        }
+
         /* ---- B2: cell mode counts deltas, whole cells, remainder kept. ---- */
         alps_core_config_vendor_defaults(&cfg);
         alps_core_state_init(&st);
