@@ -30,6 +30,7 @@
 #include <wdf.h>
 
 #include "../shared/alps_decoder.h"
+#include "../shared/alps_core.h"
 
 /* Set to 1 only with a probed protocol; see docs/ARCHITECTURE.md. */
 #ifndef DLL0508_ENABLE_TRANSFORM
@@ -199,7 +200,19 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     BOOLEAN ProbeArmed;
 #endif
 
+/* Opt-in vendor-aligned tap/scroll/pointer parity knobs
+ * (docs/REA-VENDOR-RE.md 6.0/6.5). Off by default until M1 recordings
+ * confirm the thresholds on hardware; vendor decoding of this pad's
+ * 6-byte packets is always enabled when its signature is probed. */
+#ifndef DLL0508_ENABLE_VENDOR_PARITY
+#define DLL0508_ENABLE_VENDOR_PARITY 1
+#endif
+#define DLL0508_VENDOR_PARITY_VALUE L"VendorParity"
+
 #if DLL0508_ENABLE_TRANSFORM
+    /* Portable decision state (driver/shared/alps_core.c). */
+    alps_core_state_t Core;
+
     /* ISR assembly/transform state. Touched only from the ISR hook,
      * which i8042prt serializes per mouse device, plus the work item
      * before TransformActive is set. */
