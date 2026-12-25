@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../driver/shared/alps_core.h"
+#include "../driver/shared/capture_ring.h"
 
 static int failures = 0;
 static int checks = 0;
@@ -714,6 +715,18 @@ int main(void)
               "3-finger press still works after an earlier staggered lift");
         CHECK(out.count == 4, "staggered lifts after a press add no other events");
     }
+
+    /* ---- 6. Capture ring: which entries the ISR may have overwritten ---- */
+    CHECK(capture_ring_overwritten(0, 0, 8) == 0 &&
+          capture_ring_overwritten(5, 12, 8) == 0,
+          "ring: up to size - 1 unread entries are intact");
+    CHECK(capture_ring_overwritten(5, 13, 8) == 1,
+          "ring: a full ring may lose its oldest entry to the store in progress");
+    CHECK(capture_ring_overwritten(5, 113, 8) == 101,
+          "ring: a reader far behind loses all but size - 1");
+    CHECK(capture_ring_overwritten(0xFFFFFFFEu, 2u, 8) == 0 &&
+          capture_ring_overwritten(0xFFFFFFFEu, 7u, 8) == 2,
+          "ring: the count may wrap");
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

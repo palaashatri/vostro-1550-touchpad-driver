@@ -81,6 +81,7 @@ $fs = [System.IO.File]::Create($Output)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $total = 0L
 $segment = -1
+$readFailed = $false
 $segmentStarts = New-Object System.Collections.Generic.List[double]
 # Pad bytes 9..12 of each record hold the driver's cumulative lost-byte count
 # (little-endian uint32). The baseline comes from the drain, so bytes lost
@@ -106,6 +107,7 @@ try {
             $buf, [uint32]($entrySize * 4096), [ref]$ret, [IntPtr]::Zero)
         if (-not $ok) {
             $log += "ERROR DeviceIoControl $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+            $readFailed = $true
             break
         }
         $n = [int]($ret / $entrySize)
@@ -131,10 +133,11 @@ try {
 
 # Without a baseline only a counter still at 0 proves that nothing was lost.
 $lostBytes = $null
-if ($null -ne $baseLost) { $lostBytes = [int64]$lastLost - [int64]$baseLost }
+if ($readFailed) { Write-Host 'WARNING: a read failed, so the recording stopped early.' }
+elseif ($null -ne $baseLost) { $lostBytes = [int64]$lastLost - [int64]$baseLost }
 elseif ($total -gt 0 -and $lastLost -eq 0) { $lostBytes = 0L }
 if ($null -eq $lostBytes) {
-    Write-Host 'WARNING: lost bytes unknown (no reading before the recording started); do not assume it is complete.'
+    Write-Host 'WARNING: lost bytes unknown (a read failed, or there was no reading before the start); do not assume it is complete.'
 } elseif ($lostBytes -gt 0) {
     Write-Host "WARNING: driver reports $lostBytes bytes lost during this recording; do not use it as complete."
 } else {
@@ -147,6 +150,7 @@ $log | Set-Content $logPath -Encoding UTF8
     output = [System.IO.Path]::GetFileName($Output)
     records = $total
     duration_s = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+    complete = -not $readFailed
     lost_bytes = $lostBytes
     segment_starts_s = @($segmentStarts)
     cues = $cues

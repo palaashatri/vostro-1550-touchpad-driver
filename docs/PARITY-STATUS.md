@@ -6,7 +6,7 @@ may say things that are no longer true.
 
 ## Summary
 - The pointer, tap and scroll logic is in portable C99 (`driver/shared/alps_core.c`)
-  and is tested off the driver, with 95 + 55 + 4 + 8 checks passing (see below).
+  and is tested off the driver, with 99 + 55 + 4 + 9 checks passing (see below).
 - Vendor-style tuning and the three gestures are **off by default**. They run
   only when you turn them on (see "How to turn things on").
 - **Dell's own mouse output has never been recorded**, so nothing is yet
@@ -83,7 +83,7 @@ Each gesture is turned on by its own value, so you can test them one at a time.
 
 ## Replay results (synthetic and recorded)
 - Synthetic self-test (`replay_tests.exe`): **4 checks, 0 failures**.
-- Recorded capture `tests/fixtures/gestures.bin` with `--check`: **8 checks,
+- Recorded capture `tests/fixtures/gestures.bin` with `--check`: **9 checks,
   0 failures**. The capture is complete and the objective bounds pass. Per-segment counts are in the
   replay JSON, not here. The bounds are not loosened.
 - Tap segment (22.5 to 37.5 s): it holds 37 one-finger touches, grouped as 10

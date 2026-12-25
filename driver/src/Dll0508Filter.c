@@ -330,9 +330,8 @@ Dll0508Filter_EvtCaptureIoControl(
 {
     PDLL0508_FILTER_CONTEXT ctx;
     DLL0508_CAPTURE_ENTRY *out = NULL;
-    size_t maxEntries, count = 0;
-    LONG write, read, available;
-    ULONG lost;
+    size_t maxEntries, count = 0, i;
+    ULONG write, read, available, gone, lost;
     KIRQL oldIrql;
     NTSTATUS status;
 
@@ -358,32 +357,47 @@ Dll0508Filter_EvtCaptureIoControl(
         WdfRequestComplete(Request, STATUS_DEVICE_NOT_CONNECTED);
         return;
     }
-    write = ctx->RingWrite;
-    read = ctx->CaptureRead;
+    write = (ULONG)ctx->RingWrite;
+    KeMemoryBarrier();
+    read = (ULONG)ctx->CaptureRead;
+    /* Consumer fell behind: the oldest bytes were overwritten. Count them
+     * here (the ISR does not count) and skip to the oldest kept. */
+    lost = capture_ring_overwritten(read, write, DLL0508_RING_SIZE);
+    read += lost;
     available = write - read;
-    if (available > (LONG)DLL0508_RING_SIZE) {
-        /* Consumer fell behind: the oldest bytes were overwritten. Count
-         * them here (the ISR does not count) and skip to the oldest kept. */
-        (void)InterlockedExchangeAdd(&ctx->RingLost,
-                                     available - (LONG)DLL0508_RING_SIZE);
-        read = write - (LONG)DLL0508_RING_SIZE;
-        available = (LONG)DLL0508_RING_SIZE;
-    }
-    lost = (ULONG)ctx->RingLost;
-    if ((size_t)available > maxEntries) available = (LONG)maxEntries;
+    if ((size_t)available > maxEntries) available = (ULONG)maxEntries;
     for (count = 0; count < (size_t)available; count++) {
-        LONG idx = (read + (LONG)count) & (LONG)DLL0508_RING_MASK;
+        ULONG idx = (read + (ULONG)count) & DLL0508_RING_MASK;
         out[count].Ticks = ctx->RingTime[idx];
         out[count].Byte = ctx->Ring[idx];
-        out[count].Pad[0] = (UCHAR)(lost & 0xFFu);
-        out[count].Pad[1] = (UCHAR)((lost >> 8) & 0xFFu);
-        out[count].Pad[2] = (UCHAR)((lost >> 16) & 0xFFu);
-        out[count].Pad[3] = (UCHAR)((lost >> 24) & 0xFFu);
-        out[count].Pad[4] = 0;
-        out[count].Pad[5] = 0;
-        out[count].Pad[6] = 0;
     }
-    InterlockedExchange(&ctx->CaptureRead, read + (LONG)count);
+    /* The ISR keeps running on another CPU. Drop every copied entry that it
+     * may have overwritten meanwhile and count it as lost, so the returned
+     * bytes and the loss count always describe the same data. */
+    KeMemoryBarrier();
+    gone = capture_ring_overwritten(read, (ULONG)ctx->RingWrite,
+                                    DLL0508_RING_SIZE);
+    if (gone > 0) {
+        if ((size_t)gone >= count) {
+            count = 0;
+        } else {
+            count -= gone;
+            RtlMoveMemory(out, out + gone, count * sizeof(*out));
+        }
+        lost += gone;
+        read += gone;
+    }
+    lost = lost + (ULONG)InterlockedExchangeAdd(&ctx->RingLost, (LONG)lost);
+    for (i = 0; i < count; i++) {
+        out[i].Pad[0] = (UCHAR)(lost & 0xFFu);
+        out[i].Pad[1] = (UCHAR)((lost >> 8) & 0xFFu);
+        out[i].Pad[2] = (UCHAR)((lost >> 16) & 0xFFu);
+        out[i].Pad[3] = (UCHAR)((lost >> 24) & 0xFFu);
+        out[i].Pad[4] = 0;
+        out[i].Pad[5] = 0;
+        out[i].Pad[6] = 0;
+    }
+    InterlockedExchange(&ctx->CaptureRead, (LONG)(read + (ULONG)count));
     KeReleaseSpinLock(&g_CtxLock, oldIrql);
 
     WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS,
@@ -1633,13 +1647,16 @@ Dll0508Filter_IsrHook(
     /* Observe: stash the byte. Runs at the mouse ISR's IRQL, so only
      * interlocked scalar ops and preallocated memory are used here. */
     if (DataByte != NULL) {
-        LONG index = InterlockedIncrement(&ctx->RingWrite) - 1;
+        /* Only this ISR moves RingWrite. Store the entry first, then publish
+         * it, so a reader never sees a slot that is not filled yet. */
+        LONG index = ctx->RingWrite;
         ctx->Ring[index & (LONG)DLL0508_RING_MASK] = *DataByte;
-        InterlockedIncrement(&ctx->ObservedBytes);
 #if DLL0508_ENABLE_CAPTURE
         /* Lost bytes are counted only by the capture IOCTL, once. */
         ctx->RingTime[index & (LONG)DLL0508_RING_MASK] = KeQueryInterruptTime();
 #endif
+        InterlockedIncrement(&ctx->RingWrite);
+        InterlockedIncrement(&ctx->ObservedBytes);
     }
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM

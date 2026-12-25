@@ -31,6 +31,7 @@
 
 #include "../shared/alps_decoder.h"
 #include "../shared/alps_core.h"
+#include "../shared/capture_ring.h"
 
 /* Set to 1 only with a probed protocol; see docs/ARCHITECTURE.md. */
 #ifndef DLL0508_ENABLE_TRANSFORM

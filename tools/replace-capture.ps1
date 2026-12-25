@@ -9,8 +9,15 @@
     The old file is kept as Dll0508Capture.sys.old-<time>. UpperFilters and
     services are not touched, so Dell's ApfiltrService stays the active driver.
 
-    Undo: tools\rollback-capture-check.ps1 (elevated), then restart. Or use
-    the restore point, also from Windows recovery if the PC cannot start.
+    If a run is killed between the two renames, run the script again before
+    you restart: it first puts the kept file back.
+
+    Undo (elevated, then restart). Pick what you want back:
+    - The previous capture driver: rename Dll0508Capture.sys to another name,
+      then rename the kept .old-<time> file to Dll0508Capture.sys.
+    - No capture driver, only Dell's: tools\rollback-capture-check.ps1.
+    - Everything as before: the restore point, also from Windows recovery if
+      the PC cannot start.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$NewSys,
@@ -37,7 +44,13 @@ function Test-Driver([string]$Path) {
 try {
     $id = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $id.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Not elevated' }
-    if (-not (Test-Path $target)) { throw 'Dll0508Capture.sys is not installed' }
+    if (-not (Test-Path $target)) {
+        # An earlier run may have been killed between the two renames.
+        $kept = Get-ChildItem "$target.old-*" -File | Sort-Object Name | Select-Object -Last 1
+        if (-not $kept) { throw 'Dll0508Capture.sys is not installed' }
+        Move-Item $kept.FullName $target
+        Write-Log "RECOVERED=$($kept.Name)"
+    }
     if (-not ((bcdedit.exe /enum '{current}' | Out-String) -match 'testsigning\s+Yes')) { throw 'Test signing is off' }
     Test-Driver $NewSys
     Write-Log 'CHECKS_OK'

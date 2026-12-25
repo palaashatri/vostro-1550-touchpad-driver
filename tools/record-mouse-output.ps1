@@ -134,30 +134,36 @@ public static class MouseOutputRecorder {
         return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
     }
 
-    // Installs the hook on this thread, pumps messages for the given time,
-    // removes the hook, then writes the CSV. Returns the number of rows.
-    public static int Run(string outputPath, int seconds) {
-        _proc = Hook;
-        uint threadId = GetCurrentThreadId();
-        IntPtr hook = IntPtr.Zero;
-        Timer stopTimer = null;
-        try {
-            hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(null), 0);
-            if (hook == IntPtr.Zero) {
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            }
-            stopTimer = new Timer(delegate(object state) {
-                PostThreadMessage(threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
-            }, null, seconds * 1000, Timeout.Infinite);
+    private static IntPtr _hook = IntPtr.Zero;
 
+    // Installs the hook on this thread. Call Pump and Stop on the same thread.
+    public static void Start() {
+        _proc = Hook;
+        _hook = SetWindowsHookEx(WH_MOUSE_LL, _proc, GetModuleHandle(null), 0);
+        if (_hook == IntPtr.Zero) {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    // Pumps messages for a short time. PowerShell cannot interrupt a .NET
+    // call, so the script calls this in a loop to stay stoppable (Ctrl+C).
+    public static void Pump(int milliseconds) {
+        uint threadId = GetCurrentThreadId();
+        using (Timer stopTimer = new Timer(delegate(object state) {
+            PostThreadMessage(threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+        }, null, milliseconds, Timeout.Infinite)) {
             MSG msg;
             while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0) {
                 // Messages are not dispatched; the hook runs during GetMessage.
             }
-        } finally {
-            if (stopTimer != null) stopTimer.Dispose();
-            if (hook != IntPtr.Zero) UnhookWindowsHookEx(hook);
         }
+    }
+
+    // Removes the hook, then writes the CSV. Returns the number of rows.
+    public static int Stop(string outputPath) {
+        if (_hook == IntPtr.Zero) return 0;
+        UnhookWindowsHookEx(_hook);
+        _hook = IntPtr.Zero;
 
         int count = 0;
         using (StreamWriter w = new StreamWriter(outputPath, false, new UTF8Encoding(false))) {
@@ -179,5 +185,12 @@ if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Force
 
 Write-Host "Recording mouse events for $DurationSeconds s -> $(Split-Path $fullOutput -Leaf)"
 Write-Host "No keyboard input, window titles or process names are recorded."
-$rows = [MouseOutputRecorder]::Run($fullOutput, $DurationSeconds)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+try {
+    [MouseOutputRecorder]::Start()
+    while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds) { [MouseOutputRecorder]::Pump(200) }
+} finally {
+    # Runs on Ctrl+C too, so an early stop still saves the events so far.
+    $rows = [MouseOutputRecorder]::Stop($fullOutput)
+}
 Write-Host "Saved $rows mouse events to $(Split-Path $fullOutput -Leaf)"

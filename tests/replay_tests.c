@@ -333,6 +333,7 @@ static int replay_file(const char *path, int legacy, int check)
         }
         CHECK(records > 0, "the capture is not empty");
         CHECK(got == 0, "the capture ends on a complete record");
+        CHECK(last_lost == first_lost, "no bytes were lost during the capture");
         CHECK(covered && elapsed >= SEGMENT_START_TICKS[SEGMENTS - 1] +
                                     MIN_LAST_SEGMENT_TICKS,
               "the capture covers all segments, with 5 s or more of the last");
