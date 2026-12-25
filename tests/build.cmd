@@ -31,4 +31,7 @@ cl /nologo /W4 /WX /std:c11 /Fe:"%~dp0replay_tests.exe" "%~dp0replay_tests.c" "%
 if errorlevel 1 exit /b 24
 "%~dp0replay_tests.exe"
 if errorlevel 1 exit /b 25
+rem Recorded-capture bounds (objective only, see replay_tests.c --check).
+"%~dp0replay_tests.exe" --check --vendor "%~dp0fixtures\gestures.bin"
+if errorlevel 1 exit /b 26
 echo TESTS_OK

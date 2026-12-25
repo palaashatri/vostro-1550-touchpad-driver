@@ -81,13 +81,18 @@ $fs = [System.IO.File]::Create($Output)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $total = 0L
 $segment = -1
-$log = @("GUIDED_CAPTURE_START $(Get-Date -Format o) -> $Output")
+$segmentStarts = New-Object System.Collections.Generic.List[double]
+# Cumulative lost-byte count from the pad bytes 9..12 of each record.
+$firstLost = $null
+$lastLost = [uint32]0
+$log = @("GUIDED_CAPTURE_START $(Get-Date -Format o) -> $(Split-Path $Output -Leaf)")
 try {
     while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds) {
         $elapsed = $sw.Elapsed.TotalSeconds
         $seg = [Math]::Min([int][Math]::Floor($elapsed / 15), 5)
         if ($seg -ne $segment) {
             $segment = $seg
+            $segmentStarts.Add([math]::Round($elapsed, 2))
             $label.Text = $cues[$seg] + "   [$( [int]$elapsed )s / ${DurationSeconds}s]"
             $log += ("SEG {0} @ {1:F1}s: {2}" -f ($seg + 1), $elapsed, $cues[$seg])
         }
@@ -104,6 +109,10 @@ try {
             [Runtime.InteropServices.Marshal]::Copy($buf, $bytes, 0, $bytes.Length)
             $fs.Write($bytes, 0, $bytes.Length)
             $total += $n
+            $lastLost = [BitConverter]::ToUInt32($bytes, ($n - 1) * $entrySize + 9)
+            if ($null -eq $firstLost) {
+                $firstLost = [BitConverter]::ToUInt32($bytes, 9)
+            }
         }
         [System.Windows.Forms.Application]::DoEvents()
         if ($n -eq 0) { Start-Sleep -Milliseconds 20 }
@@ -118,13 +127,23 @@ try {
     $form.Close()
 }
 
-$log += "SAVED $total records in $($sw.Elapsed.TotalSeconds.ToString('F1'))s"
+$lostBytes = 0L
+if ($null -ne $firstLost) { $lostBytes = [int64]$lastLost - [int64]$firstLost }
+if ($lostBytes -gt 0) {
+    Write-Host "WARNING: driver reports $lostBytes bytes lost during this recording; do not use it as complete."
+} else {
+    Write-Host "Lost bytes during recording: $lostBytes"
+}
+
+$log += "SAVED $total records in $($sw.Elapsed.TotalSeconds.ToString('F1'))s, lost_bytes=$lostBytes"
 $log | Set-Content $logPath -Encoding UTF8
 [ordered]@{
-    output = $Output
+    output = [System.IO.Path]::GetFileName($Output)
     records = $total
     duration_s = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+    lost_bytes = $lostBytes
+    segment_starts_s = @($segmentStarts)
     cues = $cues
-    record_format = 'uint64 ticks (100ns), uint8 byte, 7 pad bytes'
+    record_format = 'uint64 ticks (100ns), uint8 byte, 7 pad bytes; pad[0..3] = cumulative lost bytes (LE uint32)'
     note = 'Live M1 gesture capture; no keystrokes logged.'
 } | ConvertTo-Json | Set-Content $manifestPath -Encoding UTF8
