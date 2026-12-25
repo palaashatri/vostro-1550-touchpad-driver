@@ -30,6 +30,7 @@
 #include <wdf.h>
 
 #include "../shared/alps_decoder.h"
+#include "../shared/alps_core.h"
 
 /* Set to 1 only with a probed protocol; see docs/ARCHITECTURE.md. */
 #ifndef DLL0508_ENABLE_TRANSFORM
@@ -61,6 +62,20 @@
 #ifndef DLL0508_ENABLE_PROBE
 #define DLL0508_ENABLE_PROBE 0
 #endif
+
+/* Capture-only build (M1 of docs/PARITY-PLAN.md): timestamped raw byte
+ * log + read-only control-device IOCTL, with NO command-sending code.
+ * Intended to be loaded below ApfiltrService to record what the pad sends
+ * while the vendor driver runs. Mutually exclusive with probe/transform. */
+#ifndef DLL0508_ENABLE_CAPTURE
+#define DLL0508_ENABLE_CAPTURE 0
+#endif
+#if DLL0508_ENABLE_CAPTURE && (DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM)
+#error "DLL0508_ENABLE_CAPTURE must not include command-sending code"
+#endif
+
+#define DLL0508_READ_CAPTURE_IOCTL \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
 
 #define DLL0508_RING_SIZE 4096u /* power of two */
 #define DLL0508_RING_MASK (DLL0508_RING_SIZE - 1u)
@@ -149,6 +164,11 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     volatile LONG RingWrite;
     volatile LONG ObservedBytes;
     UCHAR Ring[DLL0508_RING_SIZE];
+#if DLL0508_ENABLE_CAPTURE
+    ULONGLONG RingTime[DLL0508_RING_SIZE]; /* 100 ns KeQueryInterruptTime */
+    volatile LONG CaptureRead;             /* consumer cursor */
+    volatile LONG RingLost;                /* bytes overwritten before read */
+#endif
 
     /* Protocol selected by probing (Phase 2a) or future code.
      * ALPS_PROTO_UNKNOWN until then; transform also requires the runtime
@@ -199,7 +219,19 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     BOOLEAN ProbeArmed;
 #endif
 
+/* Opt-in vendor-aligned tap/scroll/pointer parity knobs
+ * (docs/REA-VENDOR-RE.md 6.0/6.5). Off by default until M1 recordings
+ * confirm the thresholds on hardware; vendor decoding of this pad's
+ * 6-byte packets is always enabled when its signature is probed. */
+#ifndef DLL0508_ENABLE_VENDOR_PARITY
+#define DLL0508_ENABLE_VENDOR_PARITY 1
+#endif
+#define DLL0508_VENDOR_PARITY_VALUE L"VendorParity"
+
 #if DLL0508_ENABLE_TRANSFORM
+    /* Portable decision state (driver/shared/alps_core.c). */
+    alps_core_state_t Core;
+
     /* ISR assembly/transform state. Touched only from the ISR hook,
      * which i8042prt serializes per mouse device, plus the work item
      * before TransformActive is set. */

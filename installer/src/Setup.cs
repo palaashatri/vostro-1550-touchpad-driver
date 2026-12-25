@@ -703,8 +703,12 @@ internal static class Setup
         string xml =
             "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
             "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
-            "  <RegistrationInfo><Description>Activates the Dell0508 touchpad filter after boot (see docs/LEDGER.md).</Description></RegistrationInfo>\r\n" +
-            "  <Triggers><BootTrigger><Delay>PT3M</Delay><Enabled>true</Enabled></BootTrigger></Triggers>\r\n" +
+            "  <RegistrationInfo><Description>Activates the Dell0508 touchpad filter after boot or resume (see docs/LEDGER.md).</Description></RegistrationInfo>\r\n" +
+            "  <Triggers><BootTrigger><Delay>PT3M</Delay><Enabled>true</Enabled></BootTrigger>" +
+            "<EventTrigger><Enabled>true</Enabled><Delay>PT30S</Delay>" +
+            "<Subscription><QueryList><Query Id=\"0\" Path=\"System\">" +
+            "<Select Path=\"System\">*[System[Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1]]</Select>" +
+            "</Query></QueryList></Subscription></EventTrigger></Triggers>\r\n" +
             "  <Principals><Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n" +
             "  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
             "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable>" +
@@ -714,7 +718,7 @@ internal static class Setup
         string xmlPath = Path.Combine(DataDir, "arm-task.xml");
         File.WriteAllText(xmlPath, xml, Encoding.Unicode);
         string o; int r = Run("schtasks.exe", "/Create /F /TN \"" + TaskName + "\" /XML \"" + xmlPath + "\"", out o);
-        Log("Boot task '" + TaskName + "' -> " + r + " " + o.Trim());
+        Log("Boot/resume task '" + TaskName + "' -> " + r + " " + o.Trim());
         return r == 0;
     }
 

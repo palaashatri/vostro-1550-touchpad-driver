@@ -1,0 +1,92 @@
+<#
+.SYNOPSIS
+    Record timestamped raw PS/2 bytes from the capture-only Dll0508Filter build
+    (M1 of docs/PARITY-PLAN.md). Does NOT send any commands to the pad.
+
+.DESCRIPTION
+    Load the capture build BELOW Dell's driver:
+      UpperFilters = Dll0508Filter, ApfiltrService
+    (untested pairing; create a System Restore point first and keep the
+    ApfiltrService rollback available). Then run this script elevated while
+    performing scripted touchpad movements; press Ctrl-C to stop.
+
+    Output: a binary file of 16-byte records [uint64 KeQueryInterruptTime ticks,
+    byte data, 7 pad bytes] plus a .json manifest with count and duration.
+#>
+param(
+    [string]$Output = 'tests\fixtures\capture.bin',
+    [int]$DurationSeconds = 60
+)
+
+$ErrorActionPreference = 'Stop'
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Dll0508Capture {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateFile(string lpFileName, uint dwDesiredAccess,
+        uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode,
+        IntPtr lpInBuffer, uint nInBufferSize, IntPtr lpOutBuffer, uint nOutBufferSize,
+        out uint lpBytesReturned, IntPtr lpOverlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+    public const uint GENERIC_READ = 0x80000000;
+    public const uint OPEN_EXISTING = 3;
+    public const uint IOCTL_READ_CAPTURE = 0x00226008; // CTL_CODE(0x22, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
+}
+'@
+
+$path = '\\.\Dll0508Capture'
+$h = [Dll0508Capture]::CreateFile($path, [Dll0508Capture]::GENERIC_READ, 0,
+    [IntPtr]::Zero, [Dll0508Capture]::OPEN_EXISTING, 0, [IntPtr]::Zero)
+if ($h -eq [IntPtr]::new(-1)) {
+    throw "Cannot open $path (is the elevated capture build installed? error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+}
+
+$entrySize = 16
+$entriesPerRead = 4096
+$buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($entrySize * $entriesPerRead)
+$outDir = Split-Path $Output -Parent
+if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Force $outDir | Out-Null }
+$fullOutput = if ($outDir) { Join-Path (Resolve-Path $outDir).Path (Split-Path $Output -Leaf) } else { (Join-Path (Get-Location).Path (Split-Path $Output -Leaf)) }
+$fs = [System.IO.File]::Create($fullOutput)
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$total = 0L
+try {
+    Write-Host "Recording from $path for up to ${DurationSeconds}s -> $Output (Ctrl-C to stop)"
+    while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds) {
+        $ret = 0u
+        $ok = [Dll0508Capture]::DeviceIoControl($h, [Dll0508Capture]::IOCTL_READ_CAPTURE,
+            [IntPtr]::Zero, 0, $buf, [uint32]($entrySize * $entriesPerRead), [ref]$ret, [IntPtr]::Zero)
+        if (-not $ok) { throw "DeviceIoControl failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+        $n = [int]($ret / $entrySize)
+        if ($n -gt 0) {
+            $bytes = New-Object byte[] ($n * $entrySize)
+            [Runtime.InteropServices.Marshal]::Copy($buf, $bytes, 0, $bytes.Length)
+            $fs.Write($bytes, 0, $bytes.Length)
+            $total += $n
+        } else {
+            Start-Sleep -Milliseconds 20
+        }
+    }
+} finally {
+    $sw.Stop()
+    $fs.Dispose()
+    [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
+    [void][Dll0508Capture]::CloseHandle($h)
+}
+
+$manifest = [ordered]@{
+    output = $fullOutput
+    records = $total
+    duration_s = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+    record_format = 'uint64 ticks (100ns), uint8 byte, 7 pad bytes'
+    note = 'Raw pad bytes only; no keystrokes logged.'
+}
+$manifestPath = [System.IO.Path]::ChangeExtension($Output, '.json')
+$manifest | ConvertTo-Json | Set-Content $manifestPath
+Write-Host "Saved $total records ($($sw.Elapsed.TotalSeconds.ToString('F1'))s) to $Output and $manifestPath"

@@ -31,6 +31,35 @@
  */
 #include "Dll0508Filter.h"
 
+#if DLL0508_ENABLE_TRANSFORM
+/* M2 refactor: map legacy context field names onto the portable core state
+ * so the ISR/service path and power callbacks keep their existing structure
+ * while pointer/tap/scroll decisions live in driver/shared/alps_core.c. */
+#define PrevX             Core.prev_x
+#define PrevY             Core.prev_y
+#define PrevButtons       Core.prev_buttons
+#define PositionValid     Core.position_valid
+#define MoveAccumX        Core.move_accum_x
+#define MoveAccumY        Core.move_accum_y
+#define TouchActive       Core.touch_active
+#define TouchMaxFingers   Core.touch_max_fingers
+#define TouchStartX       Core.touch_start_x
+#define TouchStartY       Core.touch_start_y
+#define TouchStartTicks   Core.touch_start_ticks
+#define TouchMoved        Core.touch_moved
+#define TouchExpired      Core.touch_expired
+#define TouchButtonSeen   Core.touch_button_seen
+#define TouchTapBlocked   Core.touch_tap_blocked
+#define TapLockoutTicks   Core.tap_lockout_ticks
+#define FingerCount       Core.finger_count
+#define ScrollActive      Core.scroll_active
+#define ScrollLastX       Core.scroll_last_x
+#define ScrollLastY       Core.scroll_last_y
+#define ScrollAccumX      Core.scroll_accum_x
+#define ScrollAccumY      Core.scroll_accum_y
+#define WheelEvents       Core.wheel_events
+#endif
+
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
 static VOID Dll0508Filter_CmdDpcRoutine(
     _In_ PKDPC Dpc,
@@ -267,6 +296,139 @@ Dll0508Filter_CreateControlDevice(_In_ WDFDRIVER Driver)
 }
 #endif
 
+#if DLL0508_ENABLE_CAPTURE
+/* Capture-only control device \\.\Dll0508Capture (M1 of PARITY-PLAN.md).
+ * Read-only: exposes timestamped raw PS/2 bytes from the ISR ring so a
+ * user-mode recorder can log what the pad sends while ApfiltrService runs.
+ * This build contains no command-sending code. */
+typedef struct _DLL0508_CAPTURE_ENTRY {
+    ULONGLONG Ticks;    /* KeQueryInterruptTime, 100 ns units */
+    UCHAR Byte;
+    UCHAR Pad[7];
+} DLL0508_CAPTURE_ENTRY;
+
+static volatile PVOID g_CaptureDevice;
+static volatile LONG g_CaptureFilterCount;
+static WDFDEVICE g_CaptureCtxDevice;
+
+static VOID
+Dll0508Filter_EvtCaptureIoControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode
+    )
+{
+    PDLL0508_FILTER_CONTEXT ctx;
+    DLL0508_CAPTURE_ENTRY *out = NULL;
+    size_t maxEntries, count = 0;
+    LONG write, read, available;
+    KIRQL oldIrql;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(Queue);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    if (IoControlCode != DLL0508_READ_CAPTURE_IOCTL) {
+        WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(DLL0508_CAPTURE_ENTRY),
+                                             (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    maxEntries = OutputBufferLength / sizeof(DLL0508_CAPTURE_ENTRY);
+
+    KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+    ctx = (PDLL0508_FILTER_CONTEXT)g_CurrentCtx;
+    if (ctx == NULL) {
+        KeReleaseSpinLock(&g_CtxLock, oldIrql);
+        WdfRequestComplete(Request, STATUS_DEVICE_NOT_CONNECTED);
+        return;
+    }
+    write = ctx->RingWrite;
+    read = ctx->CaptureRead;
+    available = write - read;
+    if (available > (LONG)DLL0508_RING_SIZE) {
+        /* Consumer fell behind: skip overwritten bytes, report loss. */
+        InterlockedExchange(&ctx->RingLost,
+                            InterlockedExchange(&ctx->RingLost, 0) + (available - (LONG)DLL0508_RING_SIZE));
+        read = write - (LONG)DLL0508_RING_SIZE;
+        available = (LONG)DLL0508_RING_SIZE;
+    }
+    if ((size_t)available > maxEntries) available = (LONG)maxEntries;
+    for (count = 0; count < (size_t)available; count++) {
+        LONG idx = (read + (LONG)count) & (LONG)DLL0508_RING_MASK;
+        out[count].Ticks = ctx->RingTime[idx];
+        out[count].Byte = ctx->Ring[idx];
+        out[count].Pad[0] = out[count].Pad[1] = out[count].Pad[2] = 0;
+        out[count].Pad[3] = out[count].Pad[4] = out[count].Pad[5] = 0;
+        out[count].Pad[6] = out[count].Pad[7] = 0;
+    }
+    InterlockedExchange(&ctx->CaptureRead, read + (LONG)count);
+    KeReleaseSpinLock(&g_CtxLock, oldIrql);
+
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS,
+                                      count * sizeof(DLL0508_CAPTURE_ENTRY));
+}
+
+static VOID
+Dll0508Filter_CreateCaptureDevice(_In_ WDFDRIVER Driver)
+{
+    PWDFDEVICE_INIT init;
+    WDFDEVICE device = NULL;
+    WDF_IO_QUEUE_CONFIG queueConfig;
+    NTSTATUS status;
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\Dll0508Capture");
+    DECLARE_CONST_UNICODE_STRING(symlink, L"\\DosDevices\\Dll0508Capture");
+
+    init = WdfControlDeviceInitAllocate(Driver, &sddl);
+    if (init == NULL) return;
+    status = WdfDeviceInitAssignName(init, &name);
+    if (NT_SUCCESS(status)) {
+        status = WdfDeviceCreate(&init, WDF_NO_OBJECT_ATTRIBUTES, &device);
+    }
+    if (!NT_SUCCESS(status)) {
+        if (device == NULL) WdfDeviceInitFree(init);
+        return;
+    }
+    status = WdfDeviceCreateSymbolicLink(device, &symlink);
+    if (NT_SUCCESS(status)) {
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchSequential);
+        queueConfig.EvtIoDeviceControl = Dll0508Filter_EvtCaptureIoControl;
+        status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    }
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(device);
+        return;
+    }
+    WdfControlFinishInitializing(device);
+    (void)InterlockedExchangePointer((PVOID volatile *)&g_CaptureDevice, device);
+}
+
+static VOID
+Dll0508Filter_EvtCaptureCleanup(_In_ WDFOBJECT Object)
+{
+    PDLL0508_FILTER_CONTEXT ctx = FilterGetData((WDFDEVICE)Object);
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+    (void)InterlockedCompareExchangePointer((PVOID volatile *)&g_CurrentCtx, NULL, ctx);
+    KeReleaseSpinLock(&g_CtxLock, oldIrql);
+
+    if (InterlockedDecrement(&g_CaptureFilterCount) == 0 &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        WDFDEVICE dev = (WDFDEVICE)InterlockedExchangePointer(
+            (PVOID volatile *)&g_CaptureDevice, NULL);
+        if (dev != NULL) WdfObjectDelete(dev);
+    }
+}
+#endif /* DLL0508_ENABLE_CAPTURE */
+
 NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
@@ -288,6 +450,10 @@ DriverEntry(
         DLL0508_DBG(("Dll0508Filter: WdfDriverCreate failed 0x%x\n", status));
         return status;
     }
+
+#if DLL0508_ENABLE_CAPTURE
+    Dll0508Filter_CreateCaptureDevice(g_DriverHandle);
+#endif
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     /* Manual bring-up trigger: control device \\.\Dll0508Bringup.
@@ -766,6 +932,8 @@ Dll0508Filter_EvtDeviceAdd(
                                             DLL0508_FILTER_CONTEXT);
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     deviceAttributes.EvtCleanupCallback = Dll0508Filter_EvtDeviceCleanup;
+#elif DLL0508_ENABLE_CAPTURE
+    deviceAttributes.EvtCleanupCallback = Dll0508Filter_EvtCaptureCleanup;
 #endif
 
     status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &device);
@@ -773,6 +941,16 @@ Dll0508Filter_EvtDeviceAdd(
         DLL0508_DBG(("Dll0508Filter: WdfDeviceCreate failed 0x%x\n", status));
         return status;
     }
+
+#if DLL0508_ENABLE_CAPTURE
+    {
+        KIRQL oldIrql;
+        InterlockedIncrement(&g_CaptureFilterCount);
+        KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+        (void)InterlockedExchangePointer(&g_CurrentCtx, FilterGetData(device));
+        KeReleaseSpinLock(&g_CtxLock, oldIrql);
+    }
+#endif
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     /* Counted from here on: the cleanup callback (which decrements) now
@@ -1121,6 +1299,7 @@ Dll0508Filter_EvtDeviceD0Exit(
         ctx->TapLockoutTicks = 0;
         ctx->ScrollAccumX = 0;
         ctx->ScrollAccumY = 0;
+        alps_core_reset_transient(&ctx->Core);
         /* Clean exit: allow the next boot to re-initialize. A bugcheck
          * skips this callback, leaving 1/2 behind as the brake. */
         if (Dll0508Filter_ReadULongValue(ctx,
@@ -1271,92 +1450,50 @@ Dll0508Filter_QueueTapClick(
                              upFlag, 0, 0, 0);
 }
 
-/* Scale raw ALPS counts by PointerSpeed percent (100 = raw counts,
- * 25 = one quarter), preserving the sub-count remainder across packets so
- * slow movement is not lost. Remaining 0..99 ticks are carried into the
- * next delta for both signs. */
-static LONG
-Dll0508Filter_ScaleDelta(
-    _In_ ULONG SpeedPercent,
-    _In_ LONG Delta,
-    _Inout_ LONG *Accum
-    )
-{
-    LONG total;
-    LONG out;
-
-    if (SpeedPercent >= 100) {
-        *Accum = 0;
-        return Delta;
-    }
-    total = *Accum + Delta * (LONG)SpeedPercent;
-    out = total / 100;
-    *Accum = total - out * 100;
-    return out;
-}
-
-/* Per-packet pointer gain: BaseSpeed percent for slow movement, ramping
- * linearly toward 100% (raw counts) as the larger axis delta grows to
- * DLL0508_POINTER_ACCEL_RANGE raw counts per packet. AccelPercent 0
- * disables the ramp (pure linear scaling). */
-static ULONG
-Dll0508Filter_EffectiveSpeed(
-    _In_ ULONG BaseSpeed,
-    _In_ ULONG AccelPercent,
-    _In_ LONG Dx,
-    _In_ LONG Dy
-    )
-{
-    ULONG mag;
-    ULONG addMax;
-    ULONG add;
-    ULONG range = (ULONG)DLL0508_POINTER_ACCEL_RANGE;
-
-    if (BaseSpeed >= 100) {
-        return 100;
-    }
-    if (AccelPercent == 0) {
-        return BaseSpeed;
-    }
-    mag = (Dx < 0) ? (ULONG)(-Dx) : (ULONG)Dx;
-    if (Dy < 0) {
-        ULONG magY = (ULONG)(-Dy);
-        if (magY > mag) {
-            mag = magY;
-        }
-    } else if ((ULONG)Dy > mag) {
-        mag = (ULONG)Dy;
-    }
-    if (mag == 0) {
-        return BaseSpeed;
-    }
-    if (mag > range) {
-        mag = range;
-    }
-    addMax = ((100u - BaseSpeed) * AccelPercent) / 100u;
-    add = (addMax * mag) / range;
-    return BaseSpeed + add;
-}
-
 /*
- * Report one decoded v3 position packet. fingers >= 2 comes from a
- * following bitmap packet (semi-MT): cursor motion is suppressed and
- * finger movement becomes wheel events (step accumulators, one
- * WHEEL_DELTA per ScrollStep counts of pad travel). Single finger:
- * scaled relative deltas. ALPS y grows downward from the pad top (same
- * orientation as Windows relative LastY, positive down), so deltas
- * are taken directly; dyUp below is only used for wheel direction
- * (fingers toward the pad top = scroll up = positive wheel data).
- *
- * Wheel events must put MOUSE_WHEEL / MOUSE_HWHEEL in ButtonFlags and
- * the signed delta in ButtonData; putting them in Flags is silently
- * dropped by mouclass.
- *
- * Touch-state tracking also recognizes taps: 1 finger -> left click,
- * 2 fingers -> right click, 3 fingers -> middle click, as long as the
- * contact stays under the movement/time thresholds and no physical
- * button was pressed.
+ * Portable core adapter (M2 of docs/PARITY-PLAN.md).
+ * All pointer/tap/scroll decisions live in driver/shared/alps_core.c;
+ * this front-end only supplies configuration, timestamps and an event sink
+ * that queues MOUSE_INPUT_DATA through the saved mouclass callback.
  */
+typedef struct _DLL0508_CORE_ADAPTER {
+    PDLL0508_FILTER_CONTEXT Ctx;
+    PMOUSE_INPUT_DATA CurrentInput;
+} DLL0508_CORE_ADAPTER, *PDLL0508_CORE_ADAPTER;
+
+static VOID
+Dll0508Filter_CoreEmit(
+    _In_ PVOID User,
+    _In_ const alps_core_event_t *Ev
+    )
+{
+    PDLL0508_CORE_ADAPTER a = (PDLL0508_CORE_ADAPTER)User;
+    USHORT wheelData = (USHORT)(Ev->data * DLL0508_WHEEL_DELTA);
+
+    Dll0508Filter_QueueInput(a->Ctx, a->CurrentInput,
+                             MOUSE_MOVE_RELATIVE,
+                             (USHORT)Ev->button_flags,
+                             wheelData, Ev->dx, Ev->dy);
+}
+
+#if DLL0508_ENABLE_VENDOR_PARITY
+/* Vendor decoding is used only when this pad's probed E7/EC signature
+ * matches E7 73 02 64 + EC 88 07 9d (docs/REA-VENDOR-RE.md 6.0).
+ * Other pads keep Linux-compatible v3 decoding. */
+static UINT32
+Dll0508Filter_DecodeFlags(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx
+    )
+{
+    if (Ctx->ProbeE7Ok && Ctx->ProbeECOk &&
+        Ctx->ProbeE7[0] == 0x73 && Ctx->ProbeE7[1] == 0x02 && Ctx->ProbeE7[2] == 0x64 &&
+        Ctx->ProbeEC[0] == 0x88 && Ctx->ProbeEC[1] == 0x07 && Ctx->ProbeEC[2] >= 0x90) {
+        return ALPS_DECODE_VENDOR_V3;
+    }
+    return 0;
+}
+#endif
+
 static VOID
 Dll0508Filter_ReportPosition(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
@@ -1365,251 +1502,58 @@ Dll0508Filter_ReportPosition(
     _In_ LONG Fingers
     )
 {
-    UCHAR buttons = (UCHAR)((Pos->button_left ? 0x01 : 0) |
-                            (Pos->button_right ? 0x02 : 0) |
-                            (Pos->button_middle ? 0x04 : 0));
-    UCHAR changed = (UCHAR)(buttons ^ Ctx->PrevButtons);
-    USHORT buttonFlags = 0;
-    ULONG effectiveFingers;
-    BOOLEAN contact;
-    ULONGLONG now;
-    BOOLEAN tapPending = FALSE;
-    ULONG tapFingers = 0;
-    LONG tapMoveMax = (Ctx->TapMoveMax > 0)
-        ? (LONG)Ctx->TapMoveMax : DLL0508_DEFAULT_TAP_MOVE_MAX;
-    ULONGLONG tapTimeTicks =
-        (ULONGLONG)((Ctx->TapTimeMs > 0) ? (ULONG)Ctx->TapTimeMs
-                                         : (ULONG)DLL0508_DEFAULT_TAP_TIME_MS) *
-        10000ULL;
-    ULONGLONG tapLockoutTicks = DLL0508_TAP_LOCKOUT_TICKS;
+    alps_core_config_t cfg;
+    DLL0508_CORE_ADAPTER adapter;
+    ULONG vendorParity = 0;
 
-    /* Linux v3 quirk: real releases report x=y=z=0; a z=0 packet with
-     * nonzero x/y is a fluke mid-stream and is ignored entirely. */
-    if (Pos->x != 0 && Pos->y != 0 && Pos->z == 0) {
-        return;
+    alps_core_config_init(&cfg);
+    cfg.pointer_speed = (Ctx->PointerSpeed > 0)
+        ? (UINT32)Ctx->PointerSpeed : (UINT32)DLL0508_DEFAULT_POINTER_SPEED;
+    cfg.pointer_accel = (Ctx->PointerAccel > 0)
+        ? (UINT32)Ctx->PointerAccel : 0u;
+    cfg.pointer_accel_range = (UINT32)DLL0508_POINTER_ACCEL_RANGE;
+    cfg.scroll_step = (Ctx->ScrollStep > 0)
+        ? (UINT32)Ctx->ScrollStep : (UINT32)DLL0508_DEFAULT_SCROLL_STEP;
+    cfg.scroll_flags = (UINT32)Ctx->ScrollFlags;
+    cfg.tap_enabled = (Ctx->TapEnabled != 0) ? 1u : 0u;
+    cfg.tap_move_max = (Ctx->TapMoveMax > 0)
+        ? (UINT32)Ctx->TapMoveMax : (UINT32)DLL0508_DEFAULT_TAP_MOVE_MAX;
+    cfg.tap_time_ms = (Ctx->TapTimeMs > 0)
+        ? (UINT32)Ctx->TapTimeMs : (UINT32)DLL0508_DEFAULT_TAP_TIME_MS;
+    cfg.tap_lockout_ms = (UINT32)(DLL0508_TAP_LOCKOUT_TICKS / 10000ULL);
+
+#if DLL0508_ENABLE_VENDOR_PARITY
+    /* Opt-in vendor decision thresholds (record-first, tune-second: M1/M3/M4).
+     * Off by default so the refactor preserves existing behaviour. */
+    if (Dll0508Filter_ReadULongValue(Ctx, DLL0508_VENDOR_PARITY_VALUE, 0,
+                                     &vendorParity) &&
+        vendorParity != 0) {
+        alps_core_config_vendor_defaults(&cfg);
+        /* Keep user-tuned Parameters values in force. */
+        cfg.pointer_speed = (Ctx->PointerSpeed > 0)
+            ? (UINT32)Ctx->PointerSpeed : cfg.pointer_speed;
+        cfg.pointer_accel = (Ctx->PointerAccel > 0)
+            ? (UINT32)Ctx->PointerAccel : 0u;
+        cfg.scroll_step = (Ctx->ScrollStep > 0)
+            ? (UINT32)Ctx->ScrollStep : cfg.scroll_step;
+        cfg.scroll_flags = (UINT32)Ctx->ScrollFlags;
+        cfg.tap_enabled = (Ctx->TapEnabled != 0) ? 1u : 0u;
+        cfg.tap_move_max = (Ctx->TapMoveMax > 0)
+            ? (UINT32)Ctx->TapMoveMax : cfg.tap_move_max;
+        cfg.tap_time_ms = (Ctx->TapTimeMs > 0)
+            ? (UINT32)Ctx->TapTimeMs : cfg.tap_time_ms;
     }
+#else
+    UNREFERENCED_PARAMETER(vendorParity);
+#endif
 
-    if (changed & 0x01) {
-        buttonFlags |= (buttons & 0x01)
-            ? MOUSE_LEFT_BUTTON_DOWN : MOUSE_LEFT_BUTTON_UP;
-    }
-    if (changed & 0x02) {
-        buttonFlags |= (buttons & 0x02)
-            ? MOUSE_RIGHT_BUTTON_DOWN : MOUSE_RIGHT_BUTTON_UP;
-    }
-    if (changed & 0x04) {
-        buttonFlags |= (buttons & 0x04)
-            ? MOUSE_MIDDLE_BUTTON_DOWN : MOUSE_MIDDLE_BUTTON_UP;
-    }
-
-    effectiveFingers = (Fingers >= 2) ? (ULONG)Fingers : 1;
-    contact = (Pos->z != 0) ? TRUE : FALSE;
-    now = KeQueryInterruptTime();
-
-    if (contact) {
-        if (!Ctx->TouchActive) {
-            Ctx->TouchActive = TRUE;
-            Ctx->TouchMaxFingers = effectiveFingers;
-            Ctx->TouchTapBlocked =
-                (now < Ctx->TapLockoutTicks) ? TRUE : FALSE;
-            Ctx->TouchStartX = (LONG)Pos->x;
-            Ctx->TouchStartY = (LONG)Pos->y;
-            Ctx->TouchStartTicks = now;
-            Ctx->TouchMoved = FALSE;
-            Ctx->TouchExpired = FALSE;
-            Ctx->TouchButtonSeen = (buttons != 0) ? TRUE : FALSE;
-        } else {
-            LONG moveX;
-            LONG moveY;
-
-            if (effectiveFingers > Ctx->TouchMaxFingers) {
-                Ctx->TouchMaxFingers = effectiveFingers;
-            }
-            if (buttons != 0) {
-                Ctx->TouchButtonSeen = TRUE;
-            }
-            moveX = (LONG)Pos->x - Ctx->TouchStartX;
-            if (moveX < 0) {
-                moveX = -moveX;
-            }
-            moveY = (LONG)Pos->y - Ctx->TouchStartY;
-            if (moveY < 0) {
-                moveY = -moveY;
-            }
-            if (moveX > tapMoveMax || moveY > tapMoveMax) {
-                Ctx->TouchMoved = TRUE;
-            }
-            if (now - Ctx->TouchStartTicks > tapTimeTicks) {
-                Ctx->TouchExpired = TRUE;
-            }
-        }
-    } else if (Ctx->TouchActive) {
-        if (now - Ctx->TouchStartTicks > tapTimeTicks) {
-            Ctx->TouchExpired = TRUE;
-        }
-        if (Ctx->TapEnabled != 0 && !Ctx->TouchTapBlocked &&
-            !Ctx->TouchMoved && !Ctx->TouchExpired &&
-            !Ctx->TouchButtonSeen && buttons == 0) {
-            tapPending = TRUE;
-            tapFingers = Ctx->TouchMaxFingers;
-        }
-        /* A lift that ends a multi-finger gesture (even a cancelled short
-         * swipe that never reached the wheel step) arms a short lockout:
-         * any finger still down from that same gesture, or a contact that
-         * starts immediately after it, must not become a 1-finger click. */
-        if (Ctx->TouchMaxFingers >= 2) {
-            Ctx->TapLockoutTicks = now + tapLockoutTicks;
-        }
-        Ctx->TouchActive = FALSE;
-    }
-
-    if (Fingers >= 2 && contact) {
-        /* No cursor resync jump when dropping back to one finger. */
-        Ctx->PositionValid = FALSE;
-        Ctx->MoveAccumX = 0;
-        Ctx->MoveAccumY = 0;
-        if (!Ctx->ScrollActive) {
-            Ctx->ScrollActive = TRUE;
-            Ctx->ScrollLastX = (LONG)Pos->x;
-            Ctx->ScrollLastY = (LONG)Pos->y;
-            Ctx->ScrollAccumX = 0;
-            Ctx->ScrollAccumY = 0;
-            if (buttonFlags != 0) {
-                Dll0508Filter_QueueInput(Ctx, CurrentInput,
-                                         MOUSE_MOVE_RELATIVE,
-                                         buttonFlags, 0, 0, 0);
-                buttonFlags = 0;
-            }
-        } else {
-            LONG dx = (LONG)Pos->x - Ctx->ScrollLastX;
-            LONG dyUp = Ctx->ScrollLastY - (LONG)Pos->y;
-            LONG step = (Ctx->ScrollStep != 0)
-                ? (LONG)Ctx->ScrollStep
-                : (LONG)DLL0508_DEFAULT_SCROLL_STEP;
-            LONG wheelY = 0;
-            LONG wheelX = 0;
-
-            Ctx->ScrollLastX = (LONG)Pos->x;
-            Ctx->ScrollLastY = (LONG)Pos->y;
-            if (Ctx->ScrollFlags & 0x01) {
-                dyUp = -dyUp;
-            }
-            if (Ctx->ScrollFlags & 0x02) {
-                dx = -dx;
-            }
-            Ctx->ScrollAccumY += dyUp;
-            Ctx->ScrollAccumX += dx;
-            while (Ctx->ScrollAccumY >= step) {
-                wheelY++;
-                Ctx->ScrollAccumY -= step;
-            }
-            while (Ctx->ScrollAccumY <= -step) {
-                wheelY--;
-                Ctx->ScrollAccumY += step;
-            }
-            while (Ctx->ScrollAccumX >= step) {
-                wheelX++;
-                Ctx->ScrollAccumX -= step;
-            }
-            while (Ctx->ScrollAccumX <= -step) {
-                wheelX--;
-                Ctx->ScrollAccumX += step;
-            }
-            /* WheelDelta is a 16-bit signed value: 120 * 274 would wrap
-             * and reverse direction. Clamp to +-273 notches per packet. */
-            if (wheelY > 273) wheelY = 273;
-            if (wheelY < -273) wheelY = -273;
-            if (wheelX > 273) wheelX = 273;
-            if (wheelX < -273) wheelX = -273;
-            if (wheelY != 0) {
-                Dll0508Filter_QueueInput(
-                    Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
-                    (USHORT)(buttonFlags | MOUSE_WHEEL),
-                    (USHORT)(wheelY * DLL0508_WHEEL_DELTA), 0, 0);
-                InterlockedIncrement(&Ctx->WheelEvents);
-                Ctx->TouchMoved = TRUE;
-                buttonFlags = 0;
-            }
-            if (wheelX != 0) {
-                Dll0508Filter_QueueInput(
-                    Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
-                    (USHORT)(buttonFlags | MOUSE_HWHEEL),
-                    (USHORT)(wheelX * DLL0508_WHEEL_DELTA), 0, 0);
-                InterlockedIncrement(&Ctx->WheelEvents);
-                Ctx->TouchMoved = TRUE;
-                buttonFlags = 0;
-            }
-            if (buttonFlags != 0) {
-                Dll0508Filter_QueueInput(Ctx, CurrentInput,
-                                         MOUSE_MOVE_RELATIVE,
-                                         buttonFlags, 0, 0, 0);
-                buttonFlags = 0;
-            }
-        }
-    } else {
-        Ctx->ScrollActive = FALSE;
-        Ctx->ScrollAccumX = 0;
-        Ctx->ScrollAccumY = 0;
-        if (Pos->z == 0) {
-            /* Lift: resync so the next touch does not jump. */
-            Ctx->PositionValid = FALSE;
-            Ctx->MoveAccumX = 0;
-            Ctx->MoveAccumY = 0;
-            if (buttonFlags != 0) {
-                Dll0508Filter_QueueInput(Ctx, CurrentInput,
-                                         MOUSE_MOVE_RELATIVE,
-                                         buttonFlags, 0, 0, 0);
-                buttonFlags = 0;
-            }
-        } else {
-            LONG dx = 0;
-            LONG dy = 0;
-
-            if (Ctx->PositionValid) {
-                dx = (LONG)Pos->x - Ctx->PrevX;
-                dy = (LONG)Pos->y - Ctx->PrevY;
-            } else {
-                Ctx->MoveAccumX = 0;
-                Ctx->MoveAccumY = 0;
-            }
-            if (dx != 0 || dy != 0) {
-                ULONG baseSpeed = (Ctx->PointerSpeed > 0)
-                    ? (ULONG)Ctx->PointerSpeed
-                    : (ULONG)DLL0508_DEFAULT_POINTER_SPEED;
-                ULONG accelPercent = (Ctx->PointerAccel > 0)
-                    ? (ULONG)Ctx->PointerAccel : 0;
-                ULONG speed = Dll0508Filter_EffectiveSpeed(
-                    baseSpeed, accelPercent, dx, dy);
-                LONG moveX = Dll0508Filter_ScaleDelta(
-                    speed, dx, &Ctx->MoveAccumX);
-                LONG moveY = Dll0508Filter_ScaleDelta(
-                    speed, dy, &Ctx->MoveAccumY);
-
-                if (moveX != 0 || moveY != 0 || buttonFlags != 0) {
-                    Dll0508Filter_QueueInput(Ctx, CurrentInput,
-                                             MOUSE_MOVE_RELATIVE,
-                                             buttonFlags, 0, moveX, moveY);
-                    buttonFlags = 0;
-                }
-            } else if (buttonFlags != 0) {
-                Dll0508Filter_QueueInput(Ctx, CurrentInput,
-                                         MOUSE_MOVE_RELATIVE,
-                                         buttonFlags, 0, 0, 0);
-                buttonFlags = 0;
-            }
-            Ctx->PositionValid = TRUE;
-        }
-    }
-
-    if (tapPending) {
-        Dll0508Filter_QueueTapClick(Ctx, CurrentInput, tapFingers);
-    }
-
-    Ctx->PrevX = (LONG)Pos->x;
-    Ctx->PrevY = (LONG)Pos->y;
-    Ctx->PrevButtons = buttons;
-    Ctx->FingerCount = Fingers;
+    adapter.Ctx = Ctx;
+    adapter.CurrentInput = CurrentInput;
+    alps_core_process_packet(&Ctx->Core, &cfg, Pos, (UINT32)Fingers,
+                             KeQueryInterruptTime(),
+                             Dll0508Filter_CoreEmit, &adapter);
 }
+
 #endif /* DLL0508_ENABLE_TRANSFORM */
 
 BOOLEAN
@@ -1640,6 +1584,13 @@ Dll0508Filter_IsrHook(
         LONG index = InterlockedIncrement(&ctx->RingWrite) - 1;
         ctx->Ring[index & (LONG)DLL0508_RING_MASK] = *DataByte;
         InterlockedIncrement(&ctx->ObservedBytes);
+#if DLL0508_ENABLE_CAPTURE
+        ctx->RingTime[index & (LONG)DLL0508_RING_MASK] = KeQueryInterruptTime();
+        if (index >= (LONG)DLL0508_RING_SIZE &&
+            index - ctx->CaptureRead >= (LONG)DLL0508_RING_SIZE) {
+            InterlockedIncrement(&ctx->RingLost);
+        }
+#endif
     }
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
@@ -1739,7 +1690,13 @@ Dll0508Filter_IsrHook(
             *ContinueProcessing = FALSE;
             return TRUE;
         }
-        if (!alps_decode_v3(ctx->Packet, &pkt)) {
+        if (!alps_decode_ex(ALPS_PROTO_V3,
+#if DLL0508_ENABLE_VENDOR_PARITY
+                            Dll0508Filter_DecodeFlags(ctx),
+#else
+                            0,
+#endif
+                            ctx->Packet, sizeof(ctx->Packet), &pkt)) {
             /* Resync: drop the oldest byte, retry on subsequent bytes.
              * The dropped byte is not passed to i8042prt; in transform
              * mode the device emits only ALPS packets. */
@@ -1776,7 +1733,13 @@ Dll0508Filter_IsrHook(
                     fingers = (LONG)pkt.fingers;
                 }
                 ctx->MultiPending = FALSE;
-                if (alps_decode_v3(ctx->MultiData, &pos) &&
+                if (alps_decode_ex(ALPS_PROTO_V3,
+#if DLL0508_ENABLE_VENDOR_PARITY
+                                   Dll0508Filter_DecodeFlags(ctx),
+#else
+                                   0,
+#endif
+                                   ctx->MultiData, sizeof(ctx->MultiData), &pos) &&
                     pos.kind == ALPS_PACKET_POSITION) {
                     Dll0508Filter_ReportPosition(ctx, CurrentInput,
                                                  &pos, fingers);

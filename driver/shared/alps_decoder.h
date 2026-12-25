@@ -93,6 +93,7 @@ typedef struct {
     uint32_t finger_down : 1;   /* v1/v2: 'fin' bit */
     uint32_t gesture : 1;       /* v1/v2: 'ges' bit (hardware tap) */
     uint32_t multi_touch : 1;   /* v3: 'mt' bit on position packet */
+    uint32_t p0_bit6 : 1;       /* v3: p0 bit6 (vendor position/bitmap flag) */
     uint32_t fingers;           /* v3 bitmap: 1..4 */
     uint32_t x_map;             /* v3 bitmap coordinates */
     uint32_t y_map;
@@ -288,6 +289,62 @@ static inline int alps_decode_v3(const uint8_t p[6], alps_packet_t *out)
     return 1;
 }
 
+/* Decode flag for vendor-aligned behaviour on this pad (E7 73 02 64,
+ * EC 88 07 9d, FUN_00023788 / docs/REA-VENDOR-RE.md 6.0). */
+#define ALPS_DECODE_VENDOR_V3 0x00000001u
+
+/*
+ * alps_decode_v3_vendor - 6-byte Pinnacle decode used by the installed Dell
+ * Apfiltr.sys on E7 73 02 64 / EC 88 07 9d (6-byte collector FUN_00023788).
+ * Differences from Linux ALPS v3 (alps_decode_v3 above):
+ *   - Pressure z = (p5 & 0x3f) * 2 (Linux: p5 & 0x7f).
+ *   - Bitmap packet test is (p3 & 0x0f) == 0x0f && (p5 & 0xfc) == 0x40,
+ *     not p0 bit 6. Position packets with p0 bit 6 set are still decoded;
+ *     the bit is preserved in out->p0_bit6 and +0x316f.
+ *   - Bitmap X/Y are 15-bit/11-bit (p5 bits do not contribute here).
+ * Trackstick (p5 == 0x3f) is checked first, as in the vendor collector.
+ */
+static inline int alps_decode_v3_vendor(const uint8_t p[6], alps_packet_t *out)
+{
+    if ((p[0] & 0x8f) != 0x8f || !alps_bytes_1_to_5_clear(p))
+        return 0;
+
+    out->p0_bit6 = (p[0] & 0x40) ? 1u : 0u;
+    out->fingers = 0;
+    out->x_map = out->y_map = 0;
+    out->button_left = out->button_middle = out->button_right = 0;
+    out->finger_down = out->gesture = 0;
+    out->x = out->y = out->z = 0;
+    out->multi_touch = 0;
+
+    if (p[5] == 0x3f) {
+        out->kind = ALPS_PACKET_TRACKSTICK;
+        return 1;
+    }
+
+    if ((p[3] & 0x0f) == 0x0f && (p[5] & 0xfc) == 0x40) {
+        out->kind = ALPS_PACKET_BITMAP;
+        out->fingers = (p[5] & 0x03) + 1u;
+        out->x_map = ((p[4] & 0x7e) << 8) | ((p[1] & 0x7f) << 2) |
+                     ((p[0] & 0x30) >> 4);
+        out->y_map = ((p[3] & 0x70) << 4) | ((p[2] & 0x7f) << 1) |
+                     (p[4] & 0x01);
+        out->multi_touch = 1u;
+        return 1;
+    }
+
+    out->kind = ALPS_PACKET_POSITION;
+    out->x = ((p[1] & 0x7f) << 4) | ((p[4] & 0x30) >> 2) |
+             ((p[0] & 0x30) >> 4);
+    out->y = ((p[2] & 0x7f) << 4) | (p[4] & 0x0f);
+    out->z = (p[5] & 0x3f) * 2u;
+    out->button_left = (p[3] & 0x01) != 0;
+    out->button_right = (p[3] & 0x02) != 0;
+    out->button_middle = (p[3] & 0x04) != 0;
+    out->multi_touch = (p[4] & 0x40) != 0;
+    return 1;
+}
+
 /*
  * alps_v3_is_valid_firmware_id - validate the EC EC EC E9 reply that
  * confirms command mode (kernel alps_check_valid_firmware_id): the
@@ -357,6 +414,18 @@ static inline int alps_decode(alps_proto_t proto, const uint8_t *p,
     default:
         return 0;
     }
+}
+
+/* Decoder with optional flags (ALPS_DECODE_VENDOR_V3). */
+static inline int alps_decode_ex(alps_proto_t proto, uint32_t flags,
+                                 const uint8_t *p, uint32_t len,
+                                 alps_packet_t *out)
+{
+    if (!p || !out || len < 6)
+        return 0;
+    if (proto == ALPS_PROTO_V3 && (flags & ALPS_DECODE_VENDOR_V3))
+        return alps_decode_v3_vendor(p, out);
+    return alps_decode(proto, p, len, out);
 }
 
 #ifdef __cplusplus
