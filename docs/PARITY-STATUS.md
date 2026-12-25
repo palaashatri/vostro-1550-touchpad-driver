@@ -71,14 +71,29 @@ differences vs Dell (pressure scale, `p0` bit-6 bitmap/packet test) and a
 possible trackstick false positive. Upstream patch directions documented;
 booting Linux on this laptop for real-world validation is still pending.
 
-## Blocker for remaining hardware-dependent work
-Test signing is currently OFF on this machine (`bcdedit /enum {current}` →
-`testsigning No`). Installing any CI-built test-signed driver (including the
-capture build needed for M1 recordings) requires `bcdedit /set testsigning on`
-plus a reboot and the owner's physical scripted gestures, so M1 fixtures,
-M3/M4 threshold recording, and M5/M7 live hardware validation remain pending.
-Restore point #43 (`Before Dll0508Filter parity work (REA + GhidraMCP)`) is
-available and the vendor `ApfiltrService` rollback remains intact.
+## M1 live capture install & verification (2026-12-25)
+With the owner's approval: restore point #44 created, `bcdedit /set testsigning on`,
+CI-built capture driver (`Dll0508Capture.sys`, SHA-256 authenticode `697AC432…`)
+test-signed and installed below `ApfiltrService`, then rebooted. Verified:
+- `Dll0508Capture`: `Running`, `Manual`, `C:\WINDOWS\system32\drivers\Dll0508Capture.sys`
+- `UpperFilters` = `Dll0508Capture,ApfiltrService`; `DEVPKEY_Device_Stack` =
+  `mouclass → ApfiltrService → Dll0508Capture → i8042prt → ACPI`; Dell touchpad `OK`, `oem4.inf`.
+- Elevated capture check via `ClaudeElevatedRunner` (`evidence/capture-check.log`):
+  recorded **4096 timestamped byte records** (`tests/fixtures/boot-capture.bin`,
+  64 KiB) and replayed them through `tests/replay_tests.exe` → **379 pointer
+  move events**, 0 clicks/wheels (expected for boot/idle stream). This confirms
+  the capture hook sees live 6-byte ALPS packets and our portable core decodes them.
+- `tools/rollback-capture-check.ps1` restores `UpperFilters=ApfiltrService` and
+  removes the capture service/file (reboot afterwards).
+
+## Remaining hardware-dependent work
+The capture build is installed and working; recording **scripted physical
+gestures** (taps, swipes, scrolling, palm, typing) into `tests/fixtures/` still
+requires someone to move their fingers on the pad while `tools/capture-pad.ps1`
+runs elevated, before M3/M4 threshold tuning can be validated. M5 20-cycle
+sleep/resume verification and M7 Linux boot validation likewise require
+physical/hardware steps. Restore points #43 and #44 and `ApfiltrService`
+rollback remain available.
 
 ## Vendor parity knobs (ON by default for probed pad, opt-out via `VendorParity=0`)
 `Dll0508Filter_BuildCoreConfig` activates
