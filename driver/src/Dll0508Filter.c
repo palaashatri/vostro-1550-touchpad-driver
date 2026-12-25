@@ -296,6 +296,139 @@ Dll0508Filter_CreateControlDevice(_In_ WDFDRIVER Driver)
 }
 #endif
 
+#if DLL0508_ENABLE_CAPTURE
+/* Capture-only control device \\.\Dll0508Capture (M1 of PARITY-PLAN.md).
+ * Read-only: exposes timestamped raw PS/2 bytes from the ISR ring so a
+ * user-mode recorder can log what the pad sends while ApfiltrService runs.
+ * This build contains no command-sending code. */
+typedef struct _DLL0508_CAPTURE_ENTRY {
+    ULONGLONG Ticks;    /* KeQueryInterruptTime, 100 ns units */
+    UCHAR Byte;
+    UCHAR Pad[7];
+} DLL0508_CAPTURE_ENTRY;
+
+static volatile PVOID g_CaptureDevice;
+static volatile LONG g_CaptureFilterCount;
+static WDFDEVICE g_CaptureCtxDevice;
+
+static VOID
+Dll0508Filter_EvtCaptureIoControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode
+    )
+{
+    PDLL0508_FILTER_CONTEXT ctx;
+    DLL0508_CAPTURE_ENTRY *out = NULL;
+    size_t maxEntries, count = 0;
+    LONG write, read, available;
+    KIRQL oldIrql;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(Queue);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    if (IoControlCode != DLL0508_READ_CAPTURE_IOCTL) {
+        WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
+        return;
+    }
+    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(DLL0508_CAPTURE_ENTRY),
+                                             (PVOID *)&out, NULL);
+    if (!NT_SUCCESS(status)) {
+        WdfRequestComplete(Request, status);
+        return;
+    }
+    maxEntries = OutputBufferLength / sizeof(DLL0508_CAPTURE_ENTRY);
+
+    KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+    ctx = (PDLL0508_FILTER_CONTEXT)g_CurrentCtx;
+    if (ctx == NULL) {
+        KeReleaseSpinLock(&g_CtxLock, oldIrql);
+        WdfRequestComplete(Request, STATUS_DEVICE_NOT_CONNECTED);
+        return;
+    }
+    write = ctx->RingWrite;
+    read = ctx->CaptureRead;
+    available = write - read;
+    if (available > (LONG)DLL0508_RING_SIZE) {
+        /* Consumer fell behind: skip overwritten bytes, report loss. */
+        InterlockedExchange(&ctx->RingLost,
+                            InterlockedExchange(&ctx->RingLost, 0) + (available - (LONG)DLL0508_RING_SIZE));
+        read = write - (LONG)DLL0508_RING_SIZE;
+        available = (LONG)DLL0508_RING_SIZE;
+    }
+    if ((size_t)available > maxEntries) available = (LONG)maxEntries;
+    for (count = 0; count < (size_t)available; count++) {
+        LONG idx = (read + (LONG)count) & (LONG)DLL0508_RING_MASK;
+        out[count].Ticks = ctx->RingTime[idx];
+        out[count].Byte = ctx->Ring[idx];
+        out[count].Pad[0] = out[count].Pad[1] = out[count].Pad[2] = 0;
+        out[count].Pad[3] = out[count].Pad[4] = out[count].Pad[5] = 0;
+        out[count].Pad[6] = out[count].Pad[7] = 0;
+    }
+    InterlockedExchange(&ctx->CaptureRead, read + (LONG)count);
+    KeReleaseSpinLock(&g_CtxLock, oldIrql);
+
+    WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS,
+                                      count * sizeof(DLL0508_CAPTURE_ENTRY));
+}
+
+static VOID
+Dll0508Filter_CreateCaptureDevice(_In_ WDFDRIVER Driver)
+{
+    PWDFDEVICE_INIT init;
+    WDFDEVICE device = NULL;
+    WDF_IO_QUEUE_CONFIG queueConfig;
+    NTSTATUS status;
+    DECLARE_CONST_UNICODE_STRING(sddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+    DECLARE_CONST_UNICODE_STRING(name, L"\\Device\\Dll0508Capture");
+    DECLARE_CONST_UNICODE_STRING(symlink, L"\\DosDevices\\Dll0508Capture");
+
+    init = WdfControlDeviceInitAllocate(Driver, &sddl);
+    if (init == NULL) return;
+    status = WdfDeviceInitAssignName(init, &name);
+    if (NT_SUCCESS(status)) {
+        status = WdfDeviceCreate(&init, WDF_NO_OBJECT_ATTRIBUTES, &device);
+    }
+    if (!NT_SUCCESS(status)) {
+        if (device == NULL) WdfDeviceInitFree(init);
+        return;
+    }
+    status = WdfDeviceCreateSymbolicLink(device, &symlink);
+    if (NT_SUCCESS(status)) {
+        WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchSequential);
+        queueConfig.EvtIoDeviceControl = Dll0508Filter_EvtCaptureIoControl;
+        status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
+    }
+    if (!NT_SUCCESS(status)) {
+        WdfObjectDelete(device);
+        return;
+    }
+    WdfControlFinishInitializing(device);
+    (void)InterlockedExchangePointer((PVOID volatile *)&g_CaptureDevice, device);
+}
+
+static VOID
+Dll0508Filter_EvtCaptureCleanup(_In_ WDFOBJECT Object)
+{
+    PDLL0508_FILTER_CONTEXT ctx = FilterGetData((WDFDEVICE)Object);
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+    (void)InterlockedCompareExchangePointer((PVOID volatile *)&g_CurrentCtx, NULL, ctx);
+    KeReleaseSpinLock(&g_CtxLock, oldIrql);
+
+    if (InterlockedDecrement(&g_CaptureFilterCount) == 0 &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        WDFDEVICE dev = (WDFDEVICE)InterlockedExchangePointer(
+            (PVOID volatile *)&g_CaptureDevice, NULL);
+        if (dev != NULL) WdfObjectDelete(dev);
+    }
+}
+#endif /* DLL0508_ENABLE_CAPTURE */
+
 NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
@@ -317,6 +450,10 @@ DriverEntry(
         DLL0508_DBG(("Dll0508Filter: WdfDriverCreate failed 0x%x\n", status));
         return status;
     }
+
+#if DLL0508_ENABLE_CAPTURE
+    Dll0508Filter_CreateCaptureDevice(g_DriverHandle);
+#endif
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     /* Manual bring-up trigger: control device \\.\Dll0508Bringup.
@@ -795,6 +932,8 @@ Dll0508Filter_EvtDeviceAdd(
                                             DLL0508_FILTER_CONTEXT);
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     deviceAttributes.EvtCleanupCallback = Dll0508Filter_EvtDeviceCleanup;
+#elif DLL0508_ENABLE_CAPTURE
+    deviceAttributes.EvtCleanupCallback = Dll0508Filter_EvtCaptureCleanup;
 #endif
 
     status = WdfDeviceCreate(&DeviceInit, &deviceAttributes, &device);
@@ -802,6 +941,16 @@ Dll0508Filter_EvtDeviceAdd(
         DLL0508_DBG(("Dll0508Filter: WdfDeviceCreate failed 0x%x\n", status));
         return status;
     }
+
+#if DLL0508_ENABLE_CAPTURE
+    {
+        KIRQL oldIrql;
+        InterlockedIncrement(&g_CaptureFilterCount);
+        KeAcquireSpinLock(&g_CtxLock, &oldIrql);
+        (void)InterlockedExchangePointer(&g_CurrentCtx, FilterGetData(device));
+        KeReleaseSpinLock(&g_CtxLock, oldIrql);
+    }
+#endif
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM
     /* Counted from here on: the cleanup callback (which decrements) now
@@ -1435,6 +1584,13 @@ Dll0508Filter_IsrHook(
         LONG index = InterlockedIncrement(&ctx->RingWrite) - 1;
         ctx->Ring[index & (LONG)DLL0508_RING_MASK] = *DataByte;
         InterlockedIncrement(&ctx->ObservedBytes);
+#if DLL0508_ENABLE_CAPTURE
+        ctx->RingTime[index & (LONG)DLL0508_RING_MASK] = KeQueryInterruptTime();
+        if (index >= (LONG)DLL0508_RING_SIZE &&
+            index - ctx->CaptureRead >= (LONG)DLL0508_RING_SIZE) {
+            InterlockedIncrement(&ctx->RingLost);
+        }
+#endif
     }
 
 #if DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM

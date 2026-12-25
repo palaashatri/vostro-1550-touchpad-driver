@@ -103,7 +103,7 @@ typedef struct {
     int32_t scroll_anchor_x;
     int32_t scroll_anchor_y;
     uint64_t scroll_lock_until;
-    uint32_t wheel_events;
+    int32_t wheel_events;       /* LONG-compatible for InterlockedIncrement */
 } alps_core_state_t;
 
 void alps_core_config_init(alps_core_config_t *cfg);

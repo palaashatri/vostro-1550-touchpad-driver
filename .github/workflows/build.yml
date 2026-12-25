@@ -31,6 +31,10 @@ jobs:
         shell: cmd
         run: driver\build.cmd probe
 
+      - name: Build capture-only driver (read-only timestamped byte log)
+        shell: cmd
+        run: driver\build.cmd capture
+
       - name: Stage probe package with catalog (Inf2Cat)
         shell: pwsh
         run: |
@@ -86,5 +90,6 @@ jobs:
             tools/build-check/pkg-probe-test/*
             tools/build-check/pkg-combined-build/pkg/Dll0508Filter.sys
             tools/build-check/pkg-combined-test/*
+            tools/build-check/pkg-capture-build/pkg/Dll0508Filter.sys
             tools/build-check/app/TouchpadSettings.exe
           if-no-files-found: error

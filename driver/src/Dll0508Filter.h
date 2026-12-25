@@ -63,6 +63,20 @@
 #define DLL0508_ENABLE_PROBE 0
 #endif
 
+/* Capture-only build (M1 of docs/PARITY-PLAN.md): timestamped raw byte
+ * log + read-only control-device IOCTL, with NO command-sending code.
+ * Intended to be loaded below ApfiltrService to record what the pad sends
+ * while the vendor driver runs. Mutually exclusive with probe/transform. */
+#ifndef DLL0508_ENABLE_CAPTURE
+#define DLL0508_ENABLE_CAPTURE 0
+#endif
+#if DLL0508_ENABLE_CAPTURE && (DLL0508_ENABLE_PROBE || DLL0508_ENABLE_TRANSFORM)
+#error "DLL0508_ENABLE_CAPTURE must not include command-sending code"
+#endif
+
+#define DLL0508_READ_CAPTURE_IOCTL \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
+
 #define DLL0508_RING_SIZE 4096u /* power of two */
 #define DLL0508_RING_MASK (DLL0508_RING_SIZE - 1u)
 
@@ -150,6 +164,11 @@ typedef struct _DLL0508_FILTER_CONTEXT {
     volatile LONG RingWrite;
     volatile LONG ObservedBytes;
     UCHAR Ring[DLL0508_RING_SIZE];
+#if DLL0508_ENABLE_CAPTURE
+    ULONGLONG RingTime[DLL0508_RING_SIZE]; /* 100 ns KeQueryInterruptTime */
+    volatile LONG CaptureRead;             /* consumer cursor */
+    volatile LONG RingLost;                /* bytes overwritten before read */
+#endif
 
     /* Protocol selected by probing (Phase 2a) or future code.
      * ALPS_PROTO_UNKNOWN until then; transform also requires the runtime
