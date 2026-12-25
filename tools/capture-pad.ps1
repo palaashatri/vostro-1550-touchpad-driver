@@ -54,12 +54,17 @@ $outDir = Split-Path $Output -Parent
 if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Force $outDir | Out-Null }
 $fullOutput = if ($outDir) { Join-Path (Resolve-Path $outDir).Path (Split-Path $Output -Leaf) } else { (Join-Path (Get-Location).Path (Split-Path $Output -Leaf)) }
 $fs = [System.IO.File]::Create($fullOutput)
+# Drain any stale bytes accumulated in the ring since boot before recording.
+$drainRet = [uint32]0
+[void][Dll0508Capture]::DeviceIoControl($h, [Dll0508Capture]::IOCTL_READ_CAPTURE,
+    [IntPtr]::Zero, 0, $buf, [uint32]($entrySize * $entriesPerRead), [ref]$drainRet, [IntPtr]::Zero)
+
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $total = 0L
 try {
     Write-Host "Recording from $path for up to ${DurationSeconds}s -> $Output (Ctrl-C to stop)"
     while ($sw.Elapsed.TotalSeconds -lt $DurationSeconds) {
-        $ret = 0u
+        $ret = [uint32]0
         $ok = [Dll0508Capture]::DeviceIoControl($h, [Dll0508Capture]::IOCTL_READ_CAPTURE,
             [IntPtr]::Zero, 0, $buf, [uint32]($entrySize * $entriesPerRead), [ref]$ret, [IntPtr]::Zero)
         if (-not $ok) { throw "DeviceIoControl failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }

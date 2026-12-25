@@ -1,0 +1,7 @@
+{
+    "output":  "C:\\WINDOWS\\system32\\tests\\fixtures\\capture-check.bin",
+    "records":  4096,
+    "duration_s":  5.01,
+    "record_format":  "uint64 ticks (100ns), uint8 byte, 7 pad bytes",
+    "note":  "Raw pad bytes only; no keystrokes logged."
+}

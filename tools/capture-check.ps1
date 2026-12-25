@@ -16,7 +16,8 @@ if ((sc.exe query Dll0508Capture | Select-String 'RUNNING') -eq $null) {
     Add 'starting Dll0508Capture service...'
     Add ((sc.exe start Dll0508Capture) -join ' ')
 }
-Add ("device exists: " + (Test-Path '\\.\Dll0508Capture'))
-& (Join-Path $PSScriptRoot 'capture-pad.ps1') -Output 'tests\fixtures\capture-check.bin' -DurationSeconds 5 2>&1 | ForEach-Object { Add $_ }
+Add ('capture device: ' + $(if (Test-Path '\\.\Dll0508Capture') { 'present' } else { 'opened by recorder below' }))
+$root = Split-Path $PSScriptRoot -Parent
+& (Join-Path $PSScriptRoot 'capture-pad.ps1') -Output (Join-Path $root 'tests\fixtures\capture-check.bin') -DurationSeconds 5 2>&1 | ForEach-Object { Add $_ }
 Add ("=== end ===" )
 $lines | Set-Content $log -Encoding UTF8

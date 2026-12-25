@@ -1,0 +1,6 @@
+﻿=== M1 capture check 2026-12-25T13:08:58.1415320+05:30 ===
+testsigning: testsigning             Yes
+UpperFilters: Dll0508Capture,ApfiltrService
+service:         STATE              : 4  RUNNING 
+capture device: opened by recorder below
+=== end ===
