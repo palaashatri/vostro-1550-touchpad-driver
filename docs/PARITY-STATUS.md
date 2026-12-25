@@ -45,6 +45,23 @@ Tracks code delivered against the revised plan in `docs/PARITY-PLAN.md`
   and save fixtures under `tests/fixtures/`. Needs the owner's go-ahead and a
   restore point (per `docs/LEDGER.md` §7).
 
+### M5 (resume re-arm) — installer task updated, 20-cycle live test pending
+- `installer/src/Setup.cs` `CreateArmTask` now adds an `EventTrigger` for
+  `Microsoft-Windows-Power-Troubleshooter` Event ID 1 (resume from sleep) with
+  a 30 s delay, alongside the existing 3-minute boot trigger. Arming remains
+  entirely in user mode (`Setup.exe /arm /auto /quiet` → control-device IOCTL);
+  no kernel power callback sends pad commands, and the `TransformStatus`
+  boot-loop brake is unchanged.
+- **Not done yet:** install this build and verify 20 consecutive sleep/resume
+  cycles on hardware.
+
+## CI verification (branch `feat/portable-core`, run `51742290594`)
+All steps green: combined probe+transform, observe-only, one-shot probe and
+capture-only driver builds (`BUILD_OK`), Inf2Cat catalogs for probe and
+combined packages, decoder unit tests (`55 checks, 0 failures`) and portable
+core tests (`29 checks, 0 failures`), settings app (`APP_BUILD_OK`), and
+artifact upload including the capture binary.
+
 ## Vendor parity knobs (opt-in, off by default)
 `VendorParity=1` under the service `Parameters` key activates
 `alps_core_config_vendor_defaults()` (`CursorSpeedScale_GP=100`,
@@ -55,7 +72,7 @@ Rule 1, these stay off until M1 recordings justify the values.
 
 ## Remaining milestones
 - M3/M4: tune taps, pointer feel and scrolling from M1 recordings.
-- M5: user-mode resume re-arm for the `Dell0508 Touchpad Arm` task.
+- M5: live 20-cycle sleep/resume verification of the updated `Dell0508 Touchpad Arm` task.
 - M6: chosen gestures (3-finger flick, 3-finger press, pinch) with per-gesture
   recordings and off switches.
 - M7: Linux assessment on this laptop + upstream patches to `alps.c`/libinput.
