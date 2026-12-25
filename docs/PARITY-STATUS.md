@@ -55,12 +55,14 @@ Tracks code delivered against the revised plan in `docs/PARITY-PLAN.md`
 - **Not done yet:** install this build and verify 20 consecutive sleep/resume
   cycles on hardware.
 
-## CI verification (branch `feat/portable-core`, run `51742290594`)
+## CI verification (`main`, run `51743516394`)
 All steps green: combined probe+transform, observe-only, one-shot probe and
 capture-only driver builds (`BUILD_OK`), Inf2Cat catalogs for probe and
-combined packages, decoder unit tests (`55 checks, 0 failures`) and portable
-core tests (`29 checks, 0 failures`), settings app (`APP_BUILD_OK`), and
-artifact upload including the capture binary.
+combined packages, decoder unit tests (`55 checks, 0 failures`), portable core
+state-machine tests (`29 checks, 0 failures`), replay self-test (`4 checks,
+0 failures`) with `/WX`, strict `clang -std=c99 -Wall -Wextra -Werror` syntax
+checks on the portable core and both test harnesses, settings app
+(`APP_BUILD_OK`), and artifact upload including the capture binary.
 
 ## Vendor parity knobs (opt-in, off by default)
 `VendorParity=1` under the service `Parameters` key activates
