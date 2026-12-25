@@ -82,7 +82,7 @@ cl.exe /c /nologo /W4 /O2 /GR- /kernel /GS /Zp8 /GF /Gy /Oi ^
   /DNTDDI_VERSION=0x0A000008 /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=31 %EXTRA% ^
   /I"%KITS%\Include\%VER%\km" /I"%KITS%\Include\%VER%\km\crt" ^
   /I"%KITS%\Include\%VER%\shared" /I"%KITS%\Include\wdf\kmdf\%KMDF%" ^
-  /Fo"%OUT%\" "%ROOT%\driver\src\Dll0508Filter.c" "%ROOT%\driver\shared\alps_core.c"
+  /Fo"%OUT%\\" "%ROOT%\driver\src\Dll0508Filter.c" "%ROOT%\driver\shared\alps_core.c"
 if errorlevel 1 exit /b 20
 
 link.exe /nologo /DRIVER /KERNEL /SUBSYSTEM:NATIVE /MACHINE:X64 ^
