@@ -7,7 +7,8 @@
  *                                             -> replay a capture, print a JSON summary
  *   replay_tests.exe --check [--vendor|--legacy] <capture.bin>
  *                                             -> replay and check objective bounds;
- *                                                nonzero exit when a bound fails
+ *                                                exit 1 when a bound fails, 3 when
+ *                                                evidence for one is missing
  *
  * --vendor (default) uses alps_core_config_vendor_defaults (the vendor-aligned
  * tuning, the same as the driver with VendorParity=1). --legacy uses
@@ -22,9 +23,13 @@
  * the pair is processed with alps_core_process_pair. A position packet without
  * a bitmap is processed with fingers = 0 (alps_core_process_packet).
  *
- * Segments of tests/fixtures/gestures.bin: the on-screen cue changed at
- * 7.5, 22.5, 37.5, 52.5 and 67.5 s (evidence/guided-capture.log). People lag
- * the cue, so these boundaries are approximate.
+ * The recorder's manifest (same name, .json) gives the cue times
+ * (segment_starts_s, counted from start_ticks when present, else from the
+ * first record) and the bytes lost since the recording began (lost_bytes). It
+ * is used only when its record count matches the capture. Without it, loss is
+ * known only while the driver's counter is still 0, and the segment checks are
+ * skipped. People lag the cue, so segment boundaries are approximate. The cue
+ * times of tests/fixtures/gestures.bin come from evidence/guided-capture.log.
  */
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS /* MSVC CRT deprecates fopen(); C99 portable */
@@ -37,10 +42,7 @@
 #define SEGMENTS 6
 #define RECORD_BYTES 16
 
-/* Segment start times in 100 ns ticks (1 s = 10,000,000 ticks). */
-static const uint64_t SEGMENT_START_TICKS[SEGMENTS] = {
-    0ULL, 75000000ULL, 225000000ULL, 375000000ULL, 525000000ULL, 675000000ULL
-};
+#define TICKS_PER_SECOND 10000000.0 /* 100 ns ticks */
 /* --check needs at least 5 s of the last (palm) segment. */
 #define MIN_LAST_SEGMENT_TICKS 50000000ULL
 
@@ -118,11 +120,78 @@ static void count_event(void *user, const alps_core_event_t *ev)
     if (r->in_segments) accumulate(&r->seg[r->segment], ev);
 }
 
-static uint32_t segment_of(uint64_t elapsed_ticks)
+/* What the recorder saved next to a capture. */
+typedef struct {
+    int has_records, has_lost, has_start, has_segments;
+    uint64_t records, lost, start_ticks;
+    uint64_t seg_start[SEGMENTS];
+} manifest_t;
+
+/* Text after "key": in the manifest, or NULL. The recorders write flat JSON
+ * with unique keys, so no JSON parser is needed. */
+static const char *manifest_value(const char *text, const char *key)
+{
+    size_t n = strlen(key);
+    const char *p = text;
+    while ((p = strchr(p, '"')) != NULL) {
+        p++;
+        if (strncmp(p, key, n) == 0 && p[n] == '"') {
+            p += n + 1;
+            p += strspn(p, " \t\r\n");
+            if (*p == ':') return p + 1 + strspn(p + 1, " \t\r\n");
+        }
+    }
+    return NULL;
+}
+
+static int manifest_u64(const char *text, const char *key, uint64_t *out)
+{
+    const char *p = manifest_value(text, key);
+    if (p == NULL || *p < '0' || *p > '9') return 0; /* missing or null */
+    *out = strtoull(p, NULL, 10);
+    return 1;
+}
+
+static void read_manifest(const char *capture, manifest_t *m)
+{
+    static char text[65536];
+    char path[1024];
+    const char *p;
+    size_t n = strlen(capture);
+    FILE *f;
+    int i;
+
+    memset(m, 0, sizeof(*m));
+    if (n < 4 || n + 2 > sizeof(path) || strcmp(capture + n - 4, ".bin") != 0) return;
+    memcpy(path, capture, n - 4);
+    memcpy(path + n - 4, ".json", 6);
+    f = fopen(path, "rb");
+    if (!f) return;
+    n = fread(text, 1, sizeof(text) - 1, f);
+    fclose(f);
+    text[n] = '\0';
+
+    m->has_records = manifest_u64(text, "records", &m->records);
+    m->has_lost = manifest_u64(text, "lost_bytes", &m->lost);
+    m->has_start = manifest_u64(text, "start_ticks", &m->start_ticks);
+    p = manifest_value(text, "segment_starts_s");
+    if (p == NULL || *p++ != '[') return;
+    for (i = 0; i < SEGMENTS; i++) {
+        char *end;
+        double s = strtod(p, &end);
+        if (end == p || s < 0.0 || s > 86400.0) return;
+        m->seg_start[i] = (uint64_t)(s * TICKS_PER_SECOND);
+        if (i > 0 && m->seg_start[i] <= m->seg_start[i - 1]) return;
+        p = end + strspn(end, " \t\r\n,");
+    }
+    m->has_segments = (*p == ']');
+}
+
+static uint32_t segment_of(const manifest_t *m, uint64_t elapsed_ticks)
 {
     uint32_t s = 0, i;
     for (i = 1; i < SEGMENTS; i++) {
-        if (elapsed_ticks >= SEGMENT_START_TICKS[i]) s = i;
+        if (elapsed_ticks >= m->seg_start[i]) s = i;
     }
     return s;
 }
@@ -277,41 +346,62 @@ static int replay_file(const char *path, int legacy, int check)
     run_t run;
     uint64_t records = 0, base = 0;
     uint32_t first_lost = 0, last_lost = 0;
+    uint64_t lost;
+    int lost_known;
+    manifest_t m;
     uint64_t seg_records[SEGMENTS] = { 0 };
     uint64_t elapsed = 0;
     size_t got;
     int have_base = 0, i;
 
     if (!f) { perror(path); return 2; }
+    /* A manifest for another recording proves nothing about this one. */
+    read_manifest(path, &m);
+    while (fread(rec, 1, sizeof(rec), f) == sizeof(rec)) records++;
+    rewind(f);
+    if (!m.has_records || m.records != records) memset(&m, 0, sizeof(m));
+    records = 0;
+
     memset(&run, 0, sizeof(run));
-    run.in_segments = 1;
+    run.in_segments = m.has_segments;
     replay_init(&r, legacy, &run);
 
     while ((got = fread(rec, 1, sizeof(rec), f)) == sizeof(rec)) {
         uint64_t ticks;
         memcpy(&ticks, rec, sizeof(ticks));
         if (!have_base) {
-            base = ticks;
+            base = m.has_start ? m.start_ticks : ticks;
             have_base = 1;
             first_lost = le32(rec + 9);
         }
         last_lost = le32(rec + 9);
-        elapsed = ticks - base;
-        run.segment = segment_of(elapsed);
-        seg_records[run.segment]++;
+        elapsed = (ticks > base) ? ticks - base : 0;
+        if (m.has_segments) {
+            run.segment = segment_of(&m, elapsed);
+            seg_records[run.segment]++;
+        }
         records++;
         replay_byte(&r, rec[8], ticks);
     }
     fclose(f);
 
+    /* The counter is cumulative since the driver loaded. The records show only
+     * the loss between them; the manifest also covers the time before the
+     * first one. A counter still at 0 means that nothing was ever lost. */
+    lost = (uint32_t)(last_lost - first_lost);
+    lost_known = m.has_lost || lost > 0 || (records > 0 && last_lost == 0);
+    if (m.has_lost && m.lost > lost) lost = m.lost;
+
     printf("{\"file\":\"%s\",\"config\":\"%s\",\"records\":%llu,"
-           "\"sync_errors\":%u,\"lost_bytes\":%u,",
+           "\"sync_errors\":%u,\"lost_bytes\":",
            path, legacy ? "legacy" : "vendor", (unsigned long long)records,
-           r.col.sync_errors, last_lost - first_lost);
+           r.col.sync_errors);
+    if (lost_known) printf("%llu,", (unsigned long long)lost);
+    else printf("null,");
     printf("\"total\":{");
     print_stats(&run.total);
     printf("},\"segments\":[");
-    for (i = 0; i < SEGMENTS; i++) {
+    for (i = 0; m.has_segments && i < SEGMENTS; i++) {
         printf("%s{\"s\":%d,", i ? "," : "", i + 1);
         print_stats(&run.seg[i]);
         printf("}");
@@ -324,7 +414,7 @@ static int replay_file(const char *path, int legacy, int check)
         stats_t *s6 = &run.seg[5];
         stats_t *s1 = &run.seg[0];
         stats_t *s2 = &run.seg[1];
-        int covered = 1;
+        int covered = 1, unknown = 0;
 
         /* An empty or cut-off capture would pass every bound below, because
          * nothing in it can produce a wrong event. */
@@ -333,21 +423,31 @@ static int replay_file(const char *path, int legacy, int check)
         }
         CHECK(records > 0, "the capture is not empty");
         CHECK(got == 0, "the capture ends on a complete record");
-        CHECK(last_lost == first_lost, "no bytes were lost during the capture");
-        CHECK(covered && elapsed >= SEGMENT_START_TICKS[SEGMENTS - 1] +
-                                    MIN_LAST_SEGMENT_TICKS,
-              "the capture covers all segments, with 5 s or more of the last");
+        if (lost_known) {
+            CHECK(lost == 0, "no bytes were lost during the capture");
+        } else {
+            unknown++;
+            fprintf(stderr, "UNKNOWN: no loss count from the recorder for this capture\n");
+        }
         CHECK(r.col.sync_errors == 0, "no sync errors in the capture");
-        CHECK(s6->left_taps + s6->right_taps + s6->middle_taps + s6->middle_presses == 0,
-              "segment 6 (palm) has no clicks");
-        CHECK(s6->wheels + s6->hwheels == 0,
-              "segment 6 (palm) has no wheel events");
-        CHECK(s1->wheels + s1->hwheels + s2->wheels + s2->hwheels == 0,
-              "segments 1-2 have no wheel events");
         CHECK(run.total.zoom_in + run.total.zoom_out == 0,
               "no zoom events in the capture");
-        printf("%s: %d checks, %d failures\n", path, checks, failures);
-        return failures ? 1 : 0;
+        if (m.has_segments) {
+            CHECK(covered && elapsed >= m.seg_start[SEGMENTS - 1] +
+                                        MIN_LAST_SEGMENT_TICKS,
+                  "the capture covers all segments, with 5 s or more of the last");
+            CHECK(s6->left_taps + s6->right_taps + s6->middle_taps + s6->middle_presses == 0,
+                  "segment 6 (palm) has no clicks");
+            CHECK(s6->wheels + s6->hwheels == 0,
+                  "segment 6 (palm) has no wheel events");
+            CHECK(s1->wheels + s1->hwheels + s2->wheels + s2->hwheels == 0,
+                  "segments 1-2 have no wheel events");
+        } else {
+            unknown++;
+            fprintf(stderr, "UNKNOWN: no cue times for this capture, segment checks skipped\n");
+        }
+        printf("%s: %d checks, %d failures, %d unknown\n", path, checks, failures, unknown);
+        return failures ? 1 : (unknown ? 3 : 0);
     }
     return 0;
 }

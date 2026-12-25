@@ -27,6 +27,9 @@ public static class CapDev {
         IntPtr outBuf, uint outLen, out uint ret, IntPtr ovl);
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr h);
+    // Same clock as the driver's KeQueryInterruptTime timestamps.
+    [DllImport("kernelbase.dll")]
+    public static extern void QueryInterruptTime(out ulong ticks);
     public const uint GENERIC_READ = 0x80000000;
     public const uint OPEN_EXISTING = 3;
     public const uint IOCTL_READ = 0x00226008;
@@ -78,6 +81,8 @@ $drain = [uint32]0
     $buf, [uint32]($entrySize * 4096), [ref]$drain, [IntPtr]::Zero)
 
 $fs = [System.IO.File]::Create($Output)
+$startTicks = [uint64]0
+[CapDev]::QueryInterruptTime([ref]$startTicks)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $total = 0L
 $segment = -1
@@ -152,6 +157,8 @@ $log | Set-Content $logPath -Encoding UTF8
     duration_s = [math]::Round($sw.Elapsed.TotalSeconds, 2)
     complete = -not $readFailed
     lost_bytes = $lostBytes
+    # Cue times count from start_ticks, not from the first touch.
+    start_ticks = $startTicks
     segment_starts_s = @($segmentStarts)
     cues = $cues
     record_format = 'uint64 ticks (100ns), uint8 byte, 7 pad bytes; pad[0..3] = cumulative lost bytes (LE uint32)'

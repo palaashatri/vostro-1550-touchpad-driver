@@ -506,6 +506,30 @@ int main(void)
                   "a long z=0 run with fingers in the map is not a lift");
         }
 
+        /* A held 3-finger press is released when the finger count changes
+         * during z=0, not only when pressure returns or the fingers lift. */
+        alps_core_config_vendor_defaults(&cfg);
+        cfg.enable_three_press = 1;
+        alps_core_state_init(&st);
+        out.count = 0;
+        for (i = 0; i <= 35; i++)
+            feed_pair(&st, &cfg, &out, 800, 500, 80, 3, 0x2240, 0x00e0, t0 + MS(10 * i));
+        CHECK(count_events(&out, ALPS_CORE_EVT_BUTTON, ALPS_EVT_MIDDLE_DOWN) == 1 &&
+              count_events(&out, ALPS_CORE_EVT_BUTTON, 0) == 1,
+              "3-finger press is held");
+        feed_pair(&st, &cfg, &out, 800, 500, 0, 3, 0x2240, 0x00e0, t0 + MS(360));
+        CHECK(count_events(&out, ALPS_CORE_EVT_BUTTON, 0) == 1,
+              "z=0 with three fingers keeps the press held");
+        feed_pair(&st, &cfg, &out, 800, 500, 0, 2, 0x2200, 0x00e0, t0 + MS(370));
+        CHECK(count_events(&out, ALPS_CORE_EVT_BUTTON, ALPS_EVT_MIDDLE_UP) == 1 &&
+              st.touch_active == 1 && st.prev_x == 800,
+              "z=0 with two fingers releases the press and keeps the contact");
+        feed_pair(&st, &cfg, &out, 800, 500, 80, 3, 0x2240, 0x00e0, t0 + MS(380));
+        feed_pair(&st, &cfg, &out, 800, 500, 80, 3, 0x2240, 0x00e0, t0 + MS(1200));
+        feed(&st, &cfg, &out, 0, 0, 0, 0, 0, t0 + MS(1210));
+        CHECK(count_events(&out, ALPS_CORE_EVT_BUTTON, 0) == 2,
+              "one contact gives one press and no tap after the release");
+
         /* ---- B2: cell mode counts deltas, whole cells, remainder kept. ---- */
         alps_core_config_vendor_defaults(&cfg);
         alps_core_state_init(&st);

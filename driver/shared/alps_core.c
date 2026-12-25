@@ -532,6 +532,10 @@ static void process_packet_impl(alps_core_state_t *st,
     if (z == 0 && x != 0 && y != 0) {
         if (st->touch_active && buttons != 0u) st->touch_button_seen = 1u;
         if (st->touch_active) track_tap_map(st, x_map, y_map);
+        /* A held 3-finger press ends when the finger count changes, as it does
+         * with pressure. Only the button is released; the contact goes on. */
+        if (st->three_press_down && fingers != 3u)
+            (void)end_three_gesture(st, emit, user, now_ticks);
         st->prev_buttons = buttons;
         return;
     }

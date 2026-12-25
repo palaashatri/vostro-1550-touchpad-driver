@@ -379,11 +379,15 @@ Dll0508Filter_EvtCaptureIoControl(
                                     DLL0508_RING_SIZE);
     if (gone > 0) {
         if ((size_t)gone >= count) {
-            count = 0;
-        } else {
-            count -= gone;
-            RtlMoveMemory(out, out + gone, count * sizeof(*out));
+            /* Nothing is left to carry the new loss count. Fail the read, so
+             * the caller cannot take it for "no data, no loss". The cursor
+             * has not moved, so the next read counts these bytes. */
+            KeReleaseSpinLock(&g_CtxLock, oldIrql);
+            WdfRequestComplete(Request, STATUS_DATA_OVERRUN);
+            return;
         }
+        count -= gone;
+        RtlMoveMemory(out, out + gone, count * sizeof(*out));
         lost += gone;
         read += gone;
     }
@@ -2200,6 +2204,7 @@ Dll0508Filter_ResetTransformState(_In_ PDLL0508_FILTER_CONTEXT ctx)
     ctx->MoveAccumX = 0;
     ctx->MoveAccumY = 0;
     ctx->TouchActive = FALSE;
+    ctx->Core.contact_latched = 0; /* the next touch needs full pressure again */
     ctx->TouchMaxFingers = 0;
     ctx->TouchStartX = 0;
     ctx->TouchStartY = 0;

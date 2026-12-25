@@ -6,7 +6,7 @@ may say things that are no longer true.
 
 ## Summary
 - The pointer, tap and scroll logic is in portable C99 (`driver/shared/alps_core.c`)
-  and is tested off the driver, with 107 + 55 + 4 + 9 checks passing (see below).
+  and is tested off the driver, with 111 + 55 + 4 + 9 checks passing (see below).
 - Vendor-style tuning and the three gestures are **off by default**. They run
   only when you turn them on (see "How to turn things on").
 - **Dell's own mouse output has never been recorded**, so nothing is yet
@@ -44,12 +44,13 @@ may say things that are no longer true.
   0 to 3, little endian), counted only when the reader falls behind, and the
   record size is checked at compile time.
 - **Replay harness** (`tests/replay_tests.c`): counts taps, 3-finger presses,
-  scroll notches and zoom per segment. Segment starts are at 0, 7.5, 22.5, 37.5,
-  52.5 and 67.5 s (approximate, from the cue log). `--check` gives a pass or
-  fail on objective bounds only.
+  scroll notches and zoom per segment. The loss count and the segment start
+  times come from the recording's own manifest (`.json`). `--check` gives a
+  pass or fail on objective bounds only, and exit code 3 (unknown) when the
+  manifest does not say enough to judge one.
 - **Capture tools**: `tools/capture-pad.ps1` and `tools/guided-capture.ps1`
   report the lost-byte count and save it in the manifest; the guided run also
-  saves the segment start times. `capture-pad.ps1` has been run with the new
+  saves its start time on the driver's clock and the segment start times. `capture-pad.ps1` has been run with the new
   capture driver; `guided-capture.ps1` has not been run since these changes.
 - **Mouse-output recorder** (`tools/record-mouse-output.ps1`): records Windows'
   mouse events with a low-level mouse hook. It records no keyboard input and no
