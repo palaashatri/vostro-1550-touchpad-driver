@@ -6,6 +6,7 @@
  * docs/REA-VENDOR-RE.md 6.0 and the existing Linux ALPS v3 layout.
  */
 #include <stdio.h>
+#include <string.h>
 #include "../driver/shared/alps_core.h"
 
 static int failures = 0;
@@ -226,6 +227,58 @@ int main(void)
     pkt = make_pos(500, 380, 40, 0, 0, 0);
     alps_core_process_packet(&st, &cfg, &pkt, 2, t0 + 40000ULL, collect, &out);
     CHECK(st.scroll_axis == 1, "scroll lock preserves axis across quick lift");
+
+    /* ---- 4. M6 gestures (opt-in under vendor defaults) ---- */
+    alps_core_config_vendor_defaults(&cfg);
+    /* 3-finger press: stationary contact > 300 ms emits MIDDLE_DOWN,
+     * lift emits MIDDLE_UP and suppresses the 3-finger tap. */
+    alps_core_state_init(&st);
+    out.count = 0;
+    pkt = make_pos(600, 600, 40, 0, 0, 0);
+    alps_core_process_packet(&st, &cfg, &pkt, 3, t0, collect, &out);
+    alps_core_process_packet(&st, &cfg, &pkt, 3, t0 + 3500000ULL, collect, &out);
+    CHECK(has_event(&out, ALPS_CORE_EVT_BUTTON, ALPS_EVT_MIDDLE_DOWN, 0),
+          "3-finger press emits middle down");
+    out.count = 0;
+    pkt = make_pos(600, 600, 0, 0, 0, 0);
+    alps_core_process_packet(&st, &cfg, &pkt, 0, t0 + 3600000ULL, collect, &out);
+    CHECK(has_event(&out, ALPS_CORE_EVT_BUTTON, ALPS_EVT_MIDDLE_UP, 0),
+          "3-finger press release emits middle up");
+    CHECK(!has_event(&out, ALPS_CORE_EVT_BUTTON,
+                     ALPS_EVT_MIDDLE_DOWN | ALPS_EVT_MIDDLE_UP, 0),
+          "3-finger press does not also emit a tap");
+
+    /* 3-finger flick: rapid upward swipe emits a wheel burst on lift. */
+    alps_core_state_init(&st);
+    out.count = 0;
+    pkt = make_pos(600, 600, 40, 0, 0, 0);
+    alps_core_process_packet(&st, &cfg, &pkt, 3, t0, collect, &out);
+    pkt = make_pos(600, 500, 40, 0, 0, 0);
+    alps_core_process_packet(&st, &cfg, &pkt, 3, t0 + 50000ULL, collect, &out);
+    pkt = make_pos(600, 500, 0, 0, 0, 0);
+    alps_core_process_packet(&st, &cfg, &pkt, 0, t0 + 60000ULL, collect, &out);
+    CHECK(has_event(&out, ALPS_CORE_EVT_WHEEL, ALPS_EVT_WHEEL, 5),
+          "3-finger upward flick emits 5 upward wheel notches");
+
+    /* Pinch: 2-finger bitmap span growth emits zoom steps. */
+    alps_core_state_init(&st);
+    out.count = 0;
+    pkt = make_pos(600, 600, 40, 0, 0, 0);
+    alps_core_process_packet(&st, &cfg, &pkt, 2, t0, collect, &out);
+    {
+        alps_packet_t bm;
+        memset(&bm, 0, sizeof(bm));
+        bm.kind = ALPS_PACKET_BITMAP;
+        bm.x_map = 0x0003; /* span 1 */
+        bm.y_map = 0x0001;
+        alps_core_process_pair(&st, &cfg, &pkt, 2, &bm, t0 + 10000ULL,
+                               collect, &out);
+        bm.x_map = 0x0303; /* span 9 -> +1 zoom step at threshold 8 */
+        alps_core_process_pair(&st, &cfg, &pkt, 2, &bm, t0 + 20000ULL,
+                               collect, &out);
+    }
+    CHECK(has_event(&out, ALPS_CORE_EVT_ZOOM, 0, 1),
+          "pinch spread emits a positive zoom step");
 
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

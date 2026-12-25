@@ -47,6 +47,8 @@ static void count_event(void *user, const alps_core_event_t *ev)
         s->hwheels++;
         s->hwheel_sum += ev->data;
         break;
+    case ALPS_CORE_EVT_ZOOM:
+        break;
     }
     s->last_button_flags = ev->button_flags;
 }

@@ -1411,46 +1411,6 @@ Dll0508Filter_QueueInput(
 }
 
 /*
- * Emit a synthetic tap click: 1 finger -> left, 2 -> right, 3 -> middle.
- * Down and up are queued as separate packets because mouclass expects a
- * complete button transition per MOUSE_INPUT_DATA.
- */
-static VOID
-Dll0508Filter_QueueTapClick(
-    _In_ PDLL0508_FILTER_CONTEXT Ctx,
-    _In_ PMOUSE_INPUT_DATA CurrentInput,
-    _In_ ULONG Fingers
-    )
-{
-    USHORT downFlag;
-    USHORT upFlag;
-
-    if (!Ctx->TapEnabled) {
-        return;
-    }
-    switch (Fingers) {
-    case 1:
-        downFlag = MOUSE_LEFT_BUTTON_DOWN;
-        upFlag = MOUSE_LEFT_BUTTON_UP;
-        break;
-    case 2:
-        downFlag = MOUSE_RIGHT_BUTTON_DOWN;
-        upFlag = MOUSE_RIGHT_BUTTON_UP;
-        break;
-    case 3:
-        downFlag = MOUSE_MIDDLE_BUTTON_DOWN;
-        upFlag = MOUSE_MIDDLE_BUTTON_UP;
-        break;
-    default:
-        return;
-    }
-    Dll0508Filter_QueueInput(Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
-                             downFlag, 0, 0, 0);
-    Dll0508Filter_QueueInput(Ctx, CurrentInput, MOUSE_MOVE_RELATIVE,
-                             upFlag, 0, 0, 0);
-}
-
-/*
  * Portable core adapter (M2 of docs/PARITY-PLAN.md).
  * All pointer/tap/scroll decisions live in driver/shared/alps_core.c;
  * this front-end only supplies configuration, timestamps and an event sink
@@ -1469,6 +1429,16 @@ Dll0508Filter_CoreEmit(
 {
     PDLL0508_CORE_ADAPTER a = (PDLL0508_CORE_ADAPTER)User;
     USHORT wheelData = (USHORT)(Ev->data * DLL0508_WHEEL_DELTA);
+
+    if (Ev->kind == ALPS_CORE_EVT_ZOOM) {
+        /* Pinch zoom is emitted as a standard wheel step; a companion app
+         * can translate tagged wheel events into Ctrl+wheel when desired. */
+        Dll0508Filter_QueueInput(a->Ctx, a->CurrentInput,
+                                 MOUSE_MOVE_RELATIVE,
+                                 (USHORT)(MOUSE_WHEEL | Ev->button_flags),
+                                 wheelData, 0, 0);
+        return;
+    }
 
     Dll0508Filter_QueueInput(a->Ctx, a->CurrentInput,
                              MOUSE_MOVE_RELATIVE,
@@ -1495,63 +1465,80 @@ Dll0508Filter_DecodeFlags(
 #endif
 
 static VOID
-Dll0508Filter_ReportPosition(
+Dll0508Filter_BuildCoreConfig(
     _In_ PDLL0508_FILTER_CONTEXT Ctx,
-    _In_ PMOUSE_INPUT_DATA CurrentInput,
-    _In_ const alps_packet_t *Pos,
-    _In_ LONG Fingers
+    _Out_ alps_core_config_t *cfg
     )
 {
-    alps_core_config_t cfg;
-    DLL0508_CORE_ADAPTER adapter;
     ULONG vendorParity = 0;
 
-    alps_core_config_init(&cfg);
-    cfg.pointer_speed = (Ctx->PointerSpeed > 0)
+    alps_core_config_init(cfg);
+    cfg->pointer_speed = (Ctx->PointerSpeed > 0)
         ? (UINT32)Ctx->PointerSpeed : (UINT32)DLL0508_DEFAULT_POINTER_SPEED;
-    cfg.pointer_accel = (Ctx->PointerAccel > 0)
+    cfg->pointer_accel = (Ctx->PointerAccel > 0)
         ? (UINT32)Ctx->PointerAccel : 0u;
-    cfg.pointer_accel_range = (UINT32)DLL0508_POINTER_ACCEL_RANGE;
-    cfg.scroll_step = (Ctx->ScrollStep > 0)
+    cfg->pointer_accel_range = (UINT32)DLL0508_POINTER_ACCEL_RANGE;
+    cfg->scroll_step = (Ctx->ScrollStep > 0)
         ? (UINT32)Ctx->ScrollStep : (UINT32)DLL0508_DEFAULT_SCROLL_STEP;
-    cfg.scroll_flags = (UINT32)Ctx->ScrollFlags;
-    cfg.tap_enabled = (Ctx->TapEnabled != 0) ? 1u : 0u;
-    cfg.tap_move_max = (Ctx->TapMoveMax > 0)
+    cfg->scroll_flags = (UINT32)Ctx->ScrollFlags;
+    cfg->tap_enabled = (Ctx->TapEnabled != 0) ? 1u : 0u;
+    cfg->tap_move_max = (Ctx->TapMoveMax > 0)
         ? (UINT32)Ctx->TapMoveMax : (UINT32)DLL0508_DEFAULT_TAP_MOVE_MAX;
-    cfg.tap_time_ms = (Ctx->TapTimeMs > 0)
+    cfg->tap_time_ms = (Ctx->TapTimeMs > 0)
         ? (UINT32)Ctx->TapTimeMs : (UINT32)DLL0508_DEFAULT_TAP_TIME_MS;
-    cfg.tap_lockout_ms = (UINT32)(DLL0508_TAP_LOCKOUT_TICKS / 10000ULL);
+    cfg->tap_lockout_ms = (UINT32)(DLL0508_TAP_LOCKOUT_TICKS / 10000ULL);
 
 #if DLL0508_ENABLE_VENDOR_PARITY
-    /* Opt-in vendor decision thresholds (record-first, tune-second: M1/M3/M4).
-     * Off by default so the refactor preserves existing behaviour. */
-    if (Dll0508Filter_ReadULongValue(Ctx, DLL0508_VENDOR_PARITY_VALUE, 0,
+    /* Vendor-aligned defaults (M3/M4/M6) are ON by default for this pad's
+     * probed signature; set VendorParity=0 to opt back into legacy tuning. */
+    if (Dll0508Filter_DecodeFlags(Ctx) != 0 &&
+        Dll0508Filter_ReadULongValue(Ctx, DLL0508_VENDOR_PARITY_VALUE, 1,
                                      &vendorParity) &&
         vendorParity != 0) {
-        alps_core_config_vendor_defaults(&cfg);
+        alps_core_config_vendor_defaults(cfg);
         /* Keep user-tuned Parameters values in force. */
-        cfg.pointer_speed = (Ctx->PointerSpeed > 0)
-            ? (UINT32)Ctx->PointerSpeed : cfg.pointer_speed;
-        cfg.pointer_accel = (Ctx->PointerAccel > 0)
+        cfg->pointer_speed = (Ctx->PointerSpeed > 0)
+            ? (UINT32)Ctx->PointerSpeed : cfg->pointer_speed;
+        cfg->pointer_accel = (Ctx->PointerAccel > 0)
             ? (UINT32)Ctx->PointerAccel : 0u;
-        cfg.scroll_step = (Ctx->ScrollStep > 0)
-            ? (UINT32)Ctx->ScrollStep : cfg.scroll_step;
-        cfg.scroll_flags = (UINT32)Ctx->ScrollFlags;
-        cfg.tap_enabled = (Ctx->TapEnabled != 0) ? 1u : 0u;
-        cfg.tap_move_max = (Ctx->TapMoveMax > 0)
-            ? (UINT32)Ctx->TapMoveMax : cfg.tap_move_max;
-        cfg.tap_time_ms = (Ctx->TapTimeMs > 0)
-            ? (UINT32)Ctx->TapTimeMs : cfg.tap_time_ms;
+        cfg->scroll_step = (Ctx->ScrollStep > 0)
+            ? (UINT32)Ctx->ScrollStep : cfg->scroll_step;
+        cfg->scroll_flags = (UINT32)Ctx->ScrollFlags;
+        cfg->tap_enabled = (Ctx->TapEnabled != 0) ? 1u : 0u;
+        cfg->tap_move_max = (Ctx->TapMoveMax > 0)
+            ? (UINT32)Ctx->TapMoveMax : cfg->tap_move_max;
+        cfg->tap_time_ms = (Ctx->TapTimeMs > 0)
+            ? (UINT32)Ctx->TapTimeMs : cfg->tap_time_ms;
     }
 #else
     UNREFERENCED_PARAMETER(vendorParity);
 #endif
+}
 
+static VOID
+Dll0508Filter_ReportPosition(
+    _In_ PDLL0508_FILTER_CONTEXT Ctx,
+    _In_ PMOUSE_INPUT_DATA CurrentInput,
+    _In_ const alps_packet_t *Pos,
+    _In_ LONG Fingers,
+    _In_opt_ const alps_packet_t *Bitmap
+    )
+{
+    alps_core_config_t cfg;
+    DLL0508_CORE_ADAPTER adapter;
+
+    Dll0508Filter_BuildCoreConfig(Ctx, &cfg);
     adapter.Ctx = Ctx;
     adapter.CurrentInput = CurrentInput;
-    alps_core_process_packet(&Ctx->Core, &cfg, Pos, (UINT32)Fingers,
-                             KeQueryInterruptTime(),
-                             Dll0508Filter_CoreEmit, &adapter);
+    if (Bitmap != NULL) {
+        alps_core_process_pair(&Ctx->Core, &cfg, Pos, (UINT32)Fingers,
+                               Bitmap, KeQueryInterruptTime(),
+                               Dll0508Filter_CoreEmit, &adapter);
+    } else {
+        alps_core_process_packet(&Ctx->Core, &cfg, Pos, (UINT32)Fingers,
+                                 KeQueryInterruptTime(),
+                                 Dll0508Filter_CoreEmit, &adapter);
+    }
 }
 
 #endif /* DLL0508_ENABLE_TRANSFORM */
@@ -1742,7 +1729,7 @@ Dll0508Filter_IsrHook(
                                    ctx->MultiData, sizeof(ctx->MultiData), &pos) &&
                     pos.kind == ALPS_PACKET_POSITION) {
                     Dll0508Filter_ReportPosition(ctx, CurrentInput,
-                                                 &pos, fingers);
+                                                 &pos, fingers, &pkt);
                 }
             }
             *ContinueProcessing = FALSE;
@@ -1759,7 +1746,7 @@ Dll0508Filter_IsrHook(
             return TRUE;
         }
         ctx->MultiPending = FALSE;
-        Dll0508Filter_ReportPosition(ctx, CurrentInput, &pkt, 0);
+        Dll0508Filter_ReportPosition(ctx, CurrentInput, &pkt, 0, NULL);
         *ContinueProcessing = FALSE;
         return TRUE;
     }

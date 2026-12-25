@@ -47,6 +47,15 @@ void alps_core_config_vendor_defaults(alps_core_config_t *cfg)
     cfg->scroll_cell_v = 75;          /* Scroll_V_CellSize */
     cfg->scroll_cell_h = 100;         /* Scroll_H_CellSize */
     cfg->scroll_lock_ms = 100;        /* ScrollLock_Period */
+
+    /* M6: gestures enabled in Dell's settings on this machine. */
+    cfg->enable_three_press = 1;
+    cfg->enable_three_flick = 1;
+    cfg->enable_pinch = 1;
+    cfg->three_press_ms = 300;        /* MT_3Press_thresh_pcount=30 @ ~100 Hz */
+    cfg->flick_min_move = 50;         /* raw counts */
+    cfg->flick_max_ms = 250;          /* MT_3Flick_* timing window */
+    cfg->pinch_threshold = 8;         /* bitmap grid units per zoom step */
 }
 
 void alps_core_state_init(alps_core_state_t *st)
@@ -80,6 +89,14 @@ void alps_core_state_init(alps_core_state_t *st)
     st->scroll_anchor_y = 0;
     st->scroll_lock_until = 0;
     st->wheel_events = 0;
+    st->three_press_down = 0;
+    st->gesture_active = 0;
+    st->gesture_fingers = 0;
+    st->gesture_start_x = 0;
+    st->gesture_start_y = 0;
+    st->gesture_start_ticks = 0;
+    st->pinch_last_dist = 0;
+    st->pinch_accum = 0;
 }
 
 void alps_core_reset_transient(alps_core_state_t *st)
@@ -96,6 +113,10 @@ void alps_core_reset_transient(alps_core_state_t *st)
     st->scroll_accum_y = 0;
     st->scroll_axis = 0;
     st->scroll_lock_until = 0;
+    st->three_press_down = 0;
+    st->gesture_active = 0;
+    st->pinch_last_dist = 0;
+    st->pinch_accum = 0;
 }
 
 static void emit_button(alps_core_emit_fn emit, void *user, uint16_t flags)
@@ -186,13 +207,161 @@ static uint16_t tap_click_flags(uint32_t fingers)
     return (uint16_t)(ALPS_EVT_LEFT_DOWN | ALPS_EVT_LEFT_UP);
 }
 
-void alps_core_process_packet(alps_core_state_t *st,
+static int32_t map_span(uint32_t map)
+{
+    int lo = -1, hi = -1, i;
+    for (i = 0; i < 16; i++) {
+        if (map & (1u << i)) {
+            if (lo < 0) lo = i;
+            hi = i;
+        }
+    }
+    return (lo < 0) ? 0 : (hi - lo);
+}
+
+static void emit_zoom(alps_core_emit_fn emit, void *user, int32_t steps)
+{
+    while (steps > 0) {
+        alps_core_event_t ev;
+        ev.kind = ALPS_CORE_EVT_ZOOM;
+        ev.button_flags = 0;
+        ev.dx = ev.dy = 0;
+        ev.data = 1;
+        emit(user, &ev);
+        steps--;
+    }
+    while (steps < 0) {
+        alps_core_event_t ev;
+        ev.kind = ALPS_CORE_EVT_ZOOM;
+        ev.button_flags = 0;
+        ev.dx = ev.dy = 0;
+        ev.data = -1;
+        emit(user, &ev);
+        steps++;
+    }
+}
+
+/* M6 gesture recognition: 3-finger press, 3-finger flick, semi-MT pinch.
+ * Returns 1 when the packet was consumed by a gesture (suppress normal
+ * pointer/tap/scroll decisions), 0 otherwise. */
+static uint32_t core_gestures(alps_core_state_t *st,
                               const alps_core_config_t *cfg,
-                              const alps_packet_t *pkt,
-                              uint32_t fingers,
+                              int32_t x, int32_t y, uint32_t contact,
+                              uint32_t fingers, uint32_t x_map, uint32_t y_map,
                               uint64_t now_ticks,
-                              alps_core_emit_fn emit,
-                              void *user)
+                              alps_core_emit_fn emit, void *user)
+{
+    uint32_t press_ms, flick_ms, move_max;
+    uint32_t sx, sy, span;
+
+    /* Pinch uses the 15-bit X / 11-bit Y electrode maps from bitmap packets. */
+    if (cfg->enable_pinch && contact && fingers >= 2u && (x_map || y_map)) {
+        span = map_span(x_map);
+        if (map_span(y_map) > (int32_t)span) span = (uint32_t)map_span(y_map);
+        if (st->pinch_last_dist == 0) {
+            st->pinch_last_dist = (int32_t)span;
+            st->pinch_accum = 0;
+            st->gesture_active = 1u;
+        } else {
+            int32_t delta = (int32_t)span - st->pinch_last_dist;
+            int32_t thr = (int32_t)(cfg->pinch_threshold ? cfg->pinch_threshold : 8u);
+            st->pinch_last_dist = (int32_t)span;
+            st->pinch_accum += delta;
+            if (st->pinch_accum >= thr || st->pinch_accum <= -thr) {
+                int32_t steps = st->pinch_accum / thr;
+                if (steps == 0) steps = (st->pinch_accum > 0) ? 1 : -1;
+                emit_zoom(emit, user, steps);
+                st->pinch_accum -= steps * thr;
+            }
+        }
+        st->touch_moved = 1u;
+        return 1u;
+    }
+    if (st->pinch_last_dist != 0 && (!contact || fingers < 2u)) {
+        st->pinch_last_dist = 0;
+        st->pinch_accum = 0;
+        if (st->gesture_active) st->gesture_active = 0u;
+    }
+
+    press_ms = (cfg->three_press_ms ? cfg->three_press_ms : 300u) * TICKS_PER_MS;
+    flick_ms = (cfg->flick_max_ms ? cfg->flick_max_ms : 250u) * TICKS_PER_MS;
+    move_max = cfg->tap_move_max ? cfg->tap_move_max : 30u;
+
+    if (contact && fingers >= 3u &&
+        (cfg->enable_three_press || cfg->enable_three_flick)) {
+        if (!st->gesture_active || st->gesture_fingers < 3u) {
+            st->gesture_active = 1u;
+            st->gesture_fingers = fingers;
+            st->gesture_start_x = x;
+            st->gesture_start_y = y;
+            st->gesture_start_ticks = now_ticks;
+            st->three_press_down = 0u;
+        }
+        sx = abs_i32(x - st->gesture_start_x);
+        sy = abs_i32(y - st->gesture_start_y);
+        if (cfg->enable_three_press && !st->three_press_down &&
+            now_ticks - st->gesture_start_ticks >= press_ms &&
+            sx <= move_max * 2u && sy <= move_max * 2u) {
+            alps_core_event_t ev;
+            ev.kind = ALPS_CORE_EVT_BUTTON;
+            ev.button_flags = ALPS_EVT_MIDDLE_DOWN;
+            ev.dx = ev.dy = ev.data = 0;
+            emit(user, &ev);
+            st->three_press_down = 1u;
+            return 1u;
+        }
+        /* Suppress 3-finger scroll while a flick is forming, but let a
+         * short stationary 3-finger contact reach the normal tap path. */
+        return (sx > move_max || sy > move_max) ? 1u : 0u;
+    }
+
+    if (st->gesture_active && st->gesture_fingers >= 3u && !contact) {
+        uint32_t suppress_tap = 0u;
+        if (st->three_press_down) {
+            alps_core_event_t ev;
+            ev.kind = ALPS_CORE_EVT_BUTTON;
+            ev.button_flags = ALPS_EVT_MIDDLE_UP;
+            ev.dx = ev.dy = ev.data = 0;
+            emit(user, &ev);
+            st->three_press_down = 0u;
+            suppress_tap = 1u;
+        } else if (cfg->enable_three_flick &&
+                   now_ticks - st->gesture_start_ticks <= flick_ms) {
+            int32_t dx = x - st->gesture_start_x;
+            int32_t dy = y - st->gesture_start_y;
+            uint32_t ax = abs_i32(dx), ay = abs_i32(dy);
+            uint32_t min = (ax > ay) ? ay : ax;
+            uint32_t maj = (ax > ay) ? ax : ay;
+            int32_t notches;
+            if (maj >= (cfg->flick_min_move ? cfg->flick_min_move : 50u) &&
+                maj > 0u && min * 100u <= maj * 58u) {
+                notches = (int32_t)(maj / 20u);
+                if (notches < 1) notches = 1;
+                if (notches > 6) notches = 6;
+                if (ay >= ax) {
+                    emit_wheel(emit, user, 0, (dy < 0) ? notches : -notches, 0);
+                } else {
+                    emit_wheel(emit, user, 1, (dx > 0) ? notches : -notches, 0);
+                }
+                st->wheel_events++;
+                suppress_tap = 1u;
+            }
+        }
+        st->gesture_active = 0u;
+        st->gesture_fingers = 0;
+        if (suppress_tap) st->touch_moved = 1u;
+    }
+    return 0u;
+}
+
+static void process_packet_impl(alps_core_state_t *st,
+                                const alps_core_config_t *cfg,
+                                const alps_packet_t *pkt,
+                                uint32_t fingers,
+                                uint32_t x_map, uint32_t y_map,
+                                uint64_t now_ticks,
+                                alps_core_emit_fn emit,
+                                void *user)
 {
     uint8_t buttons, changed;
     uint16_t button_flags = 0;
@@ -216,13 +385,18 @@ void alps_core_process_packet(alps_core_state_t *st,
     emit_button(emit, user, button_flags);
     button_flags = 0;
 
-    effective_fingers = (fingers >= 2u) ? fingers : 1u;
     /* Light contact: vendor pressure scale is (p5 & 0x3f) * 2, so a
      * min_contact_z threshold suppresses palm/light contact before it can
      * start a tap or move the pointer. z == 0 is a finger lift. */
     contact = (z != 0 &&
                (cfg->min_contact_z == 0u || (uint32_t)z >= cfg->min_contact_z))
               ? 1u : 0u;
+    if (core_gestures(st, cfg, x, y, contact, fingers, x_map, y_map,
+                      now_ticks, emit, user)) {
+        goto done;
+    }
+
+    effective_fingers = (fingers >= 2u) ? fingers : 1u;
     tap_time_ticks = (uint64_t)(cfg->tap_time_ms ? cfg->tap_time_ms : 250u) * TICKS_PER_MS;
     tap_lockout_ticks = (uint64_t)(cfg->tap_lockout_ms ? cfg->tap_lockout_ms : 60u) * TICKS_PER_MS;
 
@@ -432,4 +606,30 @@ done:
     st->prev_y = y;
     st->prev_buttons = buttons;
     st->finger_count = fingers;
+}
+
+void alps_core_process_packet(alps_core_state_t *st,
+                              const alps_core_config_t *cfg,
+                              const alps_packet_t *pkt,
+                              uint32_t fingers,
+                              uint64_t now_ticks,
+                              alps_core_emit_fn emit,
+                              void *user)
+{
+    process_packet_impl(st, cfg, pkt, fingers, 0u, 0u, now_ticks, emit, user);
+}
+
+void alps_core_process_pair(alps_core_state_t *st,
+                            const alps_core_config_t *cfg,
+                            const alps_packet_t *pos,
+                            uint32_t fingers,
+                            const alps_packet_t *bitmap,
+                            uint64_t now_ticks,
+                            alps_core_emit_fn emit,
+                            void *user)
+{
+    process_packet_impl(st, cfg, pos, fingers,
+                        bitmap ? bitmap->x_map : 0u,
+                        bitmap ? bitmap->y_map : 0u,
+                        now_ticks, emit, user);
 }

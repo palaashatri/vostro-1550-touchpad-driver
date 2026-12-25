@@ -35,7 +35,8 @@ typedef enum {
     ALPS_CORE_EVT_BUTTON = 0,   /* button_flags: down/up bits */
     ALPS_CORE_EVT_MOVE,         /* dx, dy (relative pointer counts) */
     ALPS_CORE_EVT_WHEEL,        /* data: signed wheel notches (+ = up) */
-    ALPS_CORE_EVT_HWHEEL        /* data: signed horizontal notches */
+    ALPS_CORE_EVT_HWHEEL,       /* data: signed horizontal notches */
+    ALPS_CORE_EVT_ZOOM          /* data: signed pinch zoom steps (+ = spread) */
 } alps_core_event_kind_t;
 
 typedef struct {
@@ -69,6 +70,16 @@ typedef struct {
     uint32_t scroll_cell_h;         /* Scroll_H_CellSize = 100 */
     uint32_t scroll_lock_ms;        /* ScrollLock_Period = 100 */
     uint32_t jump_init_threshold;   /* JF_InitThreshold (raw-count units) */
+
+    /* M6 gestures enabled in Dell's settings on this machine
+     * (3-finger flick, 3-finger press, pinch). Off by default. */
+    uint32_t enable_three_press;    /* 3-finger stationary press -> middle click */
+    uint32_t enable_three_flick;    /* 3-finger fast swipe -> wheel burst */
+    uint32_t enable_pinch;          /* 2-finger spread/pinch -> zoom steps */
+    uint32_t three_press_ms;        /* vendor MT_3Press_thresh_pcount ~= 300 ms */
+    uint32_t flick_min_move;        /* raw counts to arm a 3-finger flick */
+    uint32_t flick_max_ms;          /* max contact duration for a flick */
+    uint32_t pinch_threshold;       /* bitmap units per zoom step */
 } alps_core_config_t;
 
 typedef struct {
@@ -104,6 +115,16 @@ typedef struct {
     int32_t scroll_anchor_y;
     uint64_t scroll_lock_until;
     int32_t wheel_events;       /* LONG-compatible for InterlockedIncrement */
+
+    /* M6 gesture state. */
+    uint32_t three_press_down;
+    uint32_t gesture_active;
+    uint32_t gesture_fingers;
+    int32_t gesture_start_x;
+    int32_t gesture_start_y;
+    uint64_t gesture_start_ticks;
+    int32_t pinch_last_dist;
+    int32_t pinch_accum;
 } alps_core_state_t;
 
 void alps_core_config_init(alps_core_config_t *cfg);
@@ -122,6 +143,18 @@ void alps_core_process_packet(alps_core_state_t *st,
                               uint64_t now_ticks,
                               alps_core_emit_fn emit,
                               void *user);
+
+/* Full packet pair: position + optional bitmap (x_map/y_map, 0 if none).
+ * Enables semi-MT pinch recognition in addition to everything in
+ * alps_core_process_packet. */
+void alps_core_process_pair(alps_core_state_t *st,
+                            const alps_core_config_t *cfg,
+                            const alps_packet_t *pos,
+                            uint32_t fingers,
+                            const alps_packet_t *bitmap,
+                            uint64_t now_ticks,
+                            alps_core_emit_fn emit,
+                            void *user);
 
 /* Reset transient touch/scroll state on lift or power transition. */
 void alps_core_reset_transient(alps_core_state_t *st);
